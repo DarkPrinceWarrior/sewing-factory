@@ -105,7 +105,8 @@ def digest(token):
 def current_user(request: Request, db: DB):
     token = request.cookies.get(COOKIE,"")
     identity = record(db,"""
-        SELECT u.id,u.name,u.email,u.role,u.staff_id,p.stage staff_stage,g.warehouse_id,w.city,w.name warehouse_name
+        SELECT u.id,u.name,u.email,u.role,u.staff_id,p.stage staff_stage,g.warehouse_id,w.city,w.name warehouse_name,
+               COALESCE(w.isolated,0) warehouse_isolated
         FROM sessions s JOIN users u ON u.id=s.user_id
           LEFT JOIN grants g ON g.user_id=u.id LEFT JOIN warehouses w ON w.id=g.warehouse_id
           LEFT JOIN staff p ON p.id=u.staff_id
@@ -115,10 +116,24 @@ def current_user(request: Request, db: DB):
         raise HTTPException(401,"Войдите в рабочее пространство")
     if identity["role"]=="regional" and (not identity["warehouse_id"] or (identity["staff_id"] and identity["staff_stage"]!="warehouse")):
         raise HTTPException(403,"Доступ к складу не назначен")
-    return {**identity,"role_name":read.ROLE_NAMES[identity["role"]]}
+    return {**identity,"warehouse_isolated":bool(identity["warehouse_isolated"]),"role_name":read.ROLE_NAMES[identity["role"]]}
 
 
 User = Annotated[dict, Depends(current_user)]
+
+_ISOLATED_STAFF_FILTER = """
+    NOT EXISTS (
+        SELECT 1 FROM users u JOIN grants g ON g.user_id=u.id JOIN warehouses w ON w.id=g.warehouse_id
+        WHERE u.staff_id=staff.id AND w.isolated=1
+    )
+"""
+
+
+def _staff_has_isolated_grant(db, staff_id):
+    return bool(record(db, """
+        SELECT 1 FROM users u JOIN grants g ON g.user_id=u.id JOIN warehouses w ON w.id=g.warehouse_id
+        WHERE u.staff_id=? AND w.isolated=1
+    """, (staff_id,)))
 
 
 def allow(user,*roles):
@@ -192,11 +207,13 @@ def workspace(db: DB, user: User):
     if user["role"] != "master":
         info["in_transit"]=record(db,"""
           SELECT COUNT(DISTINCT d.id) documents,COALESCE(SUM(l.quantity),0) quantity
-          FROM documents d JOIN lines l ON l.doc_id=d.id WHERE d.kind='transfer' AND d.status='in_transit'
+          FROM documents d JOIN lines l ON l.doc_id=d.id
+          JOIN warehouses tw ON tw.id=d.target_id
+          WHERE d.kind='transfer' AND d.status='in_transit' AND tw.isolated=0
         """)
     info.update({"items":records(db,"""SELECT i.*,(SELECT MAX(version) FROM specs s WHERE s.product_id=i.id) version
              FROM items i ORDER BY i.id"""),"specs":read.catalog_specs(db),
-                 "staff":records(db,"SELECT * FROM staff ORDER BY name"),
+                 "staff":records(db,f"SELECT * FROM staff WHERE {_ISOLATED_STAFF_FILTER} ORDER BY name"),
                  "settings":dict(db.execute("SELECT key,value FROM settings WHERE key!='seeded'").fetchall())})
     return info
 
@@ -337,7 +354,8 @@ def get_access(db:DB,user:User):
         SELECT p.id staff_id,p.name,p.position,p.active,u.id user_id,u.email,g.warehouse_id,g.granted_at,w.city,
                COALESCE(u.role,'') role
         FROM staff p LEFT JOIN users u ON u.staff_id=p.id LEFT JOIN grants g ON g.user_id=u.id
-        LEFT JOIN warehouses w ON w.id=g.warehouse_id WHERE p.stage='warehouse' ORDER BY p.name
+        LEFT JOIN warehouses w ON w.id=g.warehouse_id
+        WHERE p.stage='warehouse' AND COALESCE(w.isolated,0)=0 ORDER BY p.name
     """)
 
 
@@ -347,6 +365,8 @@ def grant_access(data:model.Access,db:DB,user:User):
     with transaction(db):
         w=ops.required(db,"warehouses",data.warehouse_id)
         p=ops.required(db,"staff",data.staff_id)
+        if w["isolated"] or _staff_has_isolated_grant(db, p["id"]):
+            raise HTTPException(403,"Доступ к изолированному складу недоступен из Иваново")
         if w["kind"]!="regional" or not p["active"] or p["stage"]!="warehouse":
             raise HTTPException(422,"Выберите действующего кладовщика и региональный склад")
         account=record(db,"SELECT id,role FROM users WHERE staff_id=?",(p["id"],))
@@ -370,6 +390,8 @@ def grant_access(data:model.Access,db:DB,user:User):
 def revoke_access(staff_id:int,db:DB,user:User):
     allow(user,"admin")
     with transaction(db):
+        if _staff_has_isolated_grant(db, staff_id):
+            raise HTTPException(403,"Доступ к изолированному складу недоступен из Иваново")
         account=record(db,"SELECT id FROM users WHERE staff_id=? AND role='regional'",(staff_id,))
         if not account:
             raise HTTPException(404,"Доступ не найден")
@@ -428,7 +450,7 @@ def receive_transfer(doc_id:int,db:DB,user:User):
     allow(user,"regional")
     with transaction(db):
         doc=ops.get_document(db,doc_id,"transfer")
-        read.guard_document(user,doc)
+        read.guard_document(user,doc,db)
         ops.receive_transfer(db,doc_id,user["id"])
     return read.detail(db,user,doc_id)
 
@@ -464,6 +486,9 @@ def add_sale(data:model.Sale,db:DB,user:User):
         warehouse_id=user["warehouse_id"]
     else:
         warehouse_id=data.warehouse_id or ops.WAREHOUSES["finished"]
+        place=ops.required(db,"warehouses",warehouse_id)
+        if place["isolated"]:
+            raise HTTPException(404,"Склад не найден")
     with transaction(db):
         doc=ops.save_sale(db,data,user["id"],warehouse_id)
     return read.detail(db,user,doc)
@@ -525,7 +550,7 @@ def add_version(item_id:int,data:model.Recipe,db:DB,user:User):
 @app.get("/api/staff")
 def list_staff(db:DB,user:User):
     allow(user,"admin","accountant","master")
-    return records(db,"SELECT * FROM staff ORDER BY name")
+    return records(db,f"SELECT * FROM staff WHERE {_ISOLATED_STAFF_FILTER} ORDER BY name")
 
 
 @app.post("/api/staff")
@@ -544,6 +569,8 @@ def update_staff(staff_id:int,data:model.Staff,db:DB,user:User):
     allow(user,"admin","accountant")
     with transaction(db):
         ops.required(db,"staff",staff_id)
+        if _staff_has_isolated_grant(db, staff_id):
+            raise HTTPException(403,"Сотрудник изолированного склада недоступен для редактирования")
         ops.past_day(data.hired_on)
         name=data.name.strip()
         travel_amount=to_units(data.travel_amount,100)
@@ -563,6 +590,8 @@ def staff(staff_id:int,db:DB,user:User,start:Date=None,end:Date=None,xlsx:bool=F
     allow(user,"admin","accountant","master")
     current=today()
     p=ops.required(db,"staff",staff_id)
+    if _staff_has_isolated_grant(db, staff_id):
+        raise HTTPException(404,"Сотрудник не найден")
     if user["role"]=="master":
         if xlsx:
             allow(user,"admin","accountant")
@@ -630,6 +659,8 @@ def save_payroll_adjustment(data:model.PayrollAdjustment,db:DB,user:User):
     allow(user,"admin","accountant")
     with transaction(db):
         ops.required(db,"staff",data.staff_id)
+        if _staff_has_isolated_grant(db, data.staff_id):
+            raise HTTPException(404,"Сотрудник не найден")
         travel=to_units(data.travel,100) if data.travel is not None else None
         debt=to_units(data.debt,100)
         advance=to_units(data.advance,100)

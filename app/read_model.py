@@ -30,6 +30,13 @@ BASE_DOC = """
 """
 
 
+def is_isolated_warehouse(db, warehouse_id):
+    if not warehouse_id:
+        return False
+    row = record(db, "SELECT isolated FROM warehouses WHERE id=?", (warehouse_id,))
+    return bool(row and row["isolated"])
+
+
 def document_scope(user, kind):
     role = user["role"]
     if role == "regional":
@@ -41,10 +48,16 @@ def document_scope(user, kind):
         raise RuleViolation("Раздел недоступен для регионального склада", 403)
     if role == "master" and kind not in ("report","opening"):
         raise RuleViolation("Операция недоступна для мастера смены", 403)
+    if kind == "sale":
+        return "NOT EXISTS (SELECT 1 FROM warehouses iw WHERE iw.id=d.source_id AND iw.isolated=1)", []
+    if kind == "transfer":
+        return "NOT EXISTS (SELECT 1 FROM warehouses iw WHERE iw.id=d.target_id AND iw.isolated=1)", []
+    if kind in ("report", "receipt"):
+        return "NOT EXISTS (SELECT 1 FROM warehouses iw WHERE iw.id IN (COALESCE(d.source_id,0), COALESCE(d.target_id,0)) AND iw.isolated=1)", []
     return "1=1", []
 
 
-def guard_document(user, doc):
+def guard_document(user, doc, db=None):
     if user["role"] == "regional":
         allowed = (doc["kind"]=="transfer" and doc["status"] in {"in_transit","received"} and doc["target_id"]==user["warehouse_id"]) or (
             doc["kind"]=="sale" and doc["source_id"]==user["warehouse_id"])
@@ -52,6 +65,15 @@ def guard_document(user, doc):
             raise RuleViolation("Документ не найден", 404)
     elif user["role"] == "master" and doc["kind"] not in {"report","opening"}:
         raise RuleViolation("Документ не найден", 404)
+    elif db is not None and user["role"] in ("admin", "accountant"):
+        if doc["kind"] == "sale" and is_isolated_warehouse(db, doc["source_id"]):
+            raise RuleViolation("Документ не найден", 404)
+        if doc["kind"] == "transfer" and is_isolated_warehouse(db, doc["target_id"]):
+            raise RuleViolation("Документ не найден", 404)
+        if doc["kind"] in ("report", "receipt") and (
+            is_isolated_warehouse(db, doc["source_id"]) or is_isolated_warehouse(db, doc["target_id"])
+        ):
+            raise RuleViolation("Документ не найден", 404)
 
 
 def document_filters(user, kind, start="", end="", stage="", status="", warehouse=0, search=""):
@@ -99,7 +121,7 @@ def list_documents(db, user, kind, start="", end="", stage="", status="", wareho
 
 def detail(db, user, doc_id):
     source = get_document(db,doc_id)
-    guard_document(user,source)
+    guard_document(user,source,db)
     d = record(db, """
         SELECT d.id,d.kind,d.code,d.status,d.date,d.created_at,d.updated_at,d.stage,d.shift,
                COALESCE(d.source_id, CASE WHEN d.kind='report' THEN 1 END) source_id,d.target_id,
@@ -154,7 +176,7 @@ def detail(db, user, doc_id):
     elif user["role"]=="master":
         d["movements"] = records(db,moves+" AND w.kind!='regional' ORDER BY m.id",(doc_id,))
     else:
-        d["movements"] = records(db,moves+" ORDER BY m.id",(doc_id,))
+        d["movements"] = records(db,moves+" AND w.isolated=0 ORDER BY m.id",(doc_id,))
     d["events"] = records(db, """
         SELECT e.action,e.happened_at,e.memo,u.name actor FROM events e JOIN users u ON u.id=e.actor_id
         WHERE e.doc_id=? ORDER BY e.id""",(doc_id,))
@@ -164,7 +186,8 @@ def detail(db, user, doc_id):
 def stocks(db,user,warehouse_id):
     w=record(db,"SELECT * FROM warehouses WHERE id=?",(warehouse_id,))
     if not w or (user["role"]=="regional" and w["id"]!=user["warehouse_id"]) or (
-            user["role"]=="master" and w["kind"]=="regional"):
+            user["role"]=="master" and w["kind"]=="regional") or (
+            user["role"]!="regional" and w["isolated"]):
         raise RuleViolation("Склад не найден",404)
     day=today()
     rows=records(db, """
@@ -191,7 +214,7 @@ def warehouse_summary(db,user):
     elif user["role"]=="master":
         filter,params="WHERE w.kind!='regional'",()
     else:
-        filter,params="",()
+        filter,params="WHERE w.isolated=0",()
     rows=records(db,"""
         SELECT w.*,COALESCE(SUM(b.quantity),0) quantity,COALESCE(SUM(b.value),0) value,
                SUM(CASE WHEN b.quantity>0 THEN 1 ELSE 0 END) positions
@@ -300,7 +323,11 @@ def payroll(db,start,end,stage="",staff=0,include_zero=False):
       ) GROUP BY staff_id
     """,(start,end,start,end))}
     adj_map={r["staff_id"]: r for r in records(db,"SELECT * FROM payroll_adjustments WHERE month=?",(month,))}
-    sql="SELECT id,name,stage,position,active,travel_eligible,travel_amount FROM staff WHERE 1=1"
+    sql="""SELECT id,name,stage,position,active,travel_eligible,travel_amount FROM staff
+           WHERE NOT EXISTS (
+             SELECT 1 FROM users u JOIN grants g ON g.user_id=u.id JOIN warehouses w ON w.id=g.warehouse_id
+             WHERE u.staff_id=staff.id AND w.isolated=1
+           )"""
     params=[]
     if stage:
         sql+=" AND stage=?"

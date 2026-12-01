@@ -32,11 +32,12 @@ def amount(client, depot, item):
 def test_seed_and_exports(client):
     ws = login(client, "admin")
     assert len(ws["staff"]) >= 60
-    assert len(ws["warehouses"]) == 9
+    assert len(ws["warehouses"]) == 8
+    assert all(w["id"] != 6 for w in ws["warehouses"])
     assert len([i for i in ws["items"] if i["kind"] == "product"]) == 24
     since = client.get("/api/documents/report?start=2025-01-01&end=2025-01-31").json()
     assert since["total"] > 40
-    assert client.get("/api/documents/sale").json()["total"] > 5000
+    assert client.get("/api/documents/sale").json()["total"] > 3500
     res = client.get("/api/documents/report?start=2025-01-01&end=2025-01-31&xlsx=true")
     file = load_workbook(io.BytesIO(res.content), data_only=True)
     assert file.active.max_row == since["total"] + 1
@@ -92,57 +93,58 @@ def test_report_posts_effects_together(client):
 def test_transfer_and_sale_respect_warehouse_scope(client):
     ws = login(client, "admin")
     item = 100
-    finished, moscow = amount(client,5,item), amount(client,6,item)
-    payload = {"date":today(),"target_id":6,"lines":[{"item_id":item,"quantity":3,"price":"1590"}]}
+    finished, spb = amount(client,5,item), amount(client,7,item)
+    payload = {"date":today(),"target_id":7,"lines":[{"item_id":item,"quantity":3,"price":"1590"}]}
     draft = client.post("/api/transfers", json=payload)
     assert draft.status_code == 200, draft.text
     doc = draft.json()["id"]
     assert amount(client,5,item) == finished
-    assert amount(client,6,item) == moscow
+    assert amount(client,7,item) == spb
 
     payload["lines"][0]["quantity"] = 4
     sent = client.post(f"/api/transfers/{doc}/send", json=payload)
     assert sent.status_code == 200 and sent.json()["status"] == "in_transit"
     assert amount(client,5,item) == finished - 4000
-    assert amount(client,6,item) == moscow
+    assert amount(client,7,item) == spb
     assert client.post(f"/api/transfers/{doc}/send").status_code == 409
 
-    ws = login(client, "petersburg")
-    assert [w["id"] for w in ws["warehouses"]] == [7]
+    ws = login(client, "yaroslavl")
+    assert [w["id"] for w in ws["warehouses"]] == [8]
+    assert client.get("/api/warehouses/7").status_code == 404
     assert client.get("/api/warehouses/6").status_code == 404
     assert client.get(f"/api/document/{doc}").status_code == 404
     assert client.post(f"/api/transfers/{doc}/receive").status_code == 404
     assert client.get("/api/payroll").status_code == 403
     assert client.get("/api/access").status_code == 403
 
-    login(client, "moscow")
+    login(client, "petersburg")
     received = client.post(f"/api/transfers/{doc}/receive")
     assert received.status_code == 200 and received.json()["status"] == "received"
-    assert amount(client,6,item) == moscow + 4000
+    assert amount(client,7,item) == spb + 4000
     assert client.post(f"/api/transfers/{doc}/receive").status_code == 409
     sale = {"payment":"card","request_key":str(uuid4()),"lines":[{"item_id":item,"quantity":2}]}
-    assert client.post("/api/sales", json={**sale,"warehouse_id":7}).status_code == 403
+    assert client.post("/api/sales", json={**sale,"warehouse_id":8}).status_code == 403
     sold = client.post("/api/sales", json=sale)
     assert sold.status_code == 200, sold.text
     assert sold.json()["total"] == 398000
     assert client.post("/api/sales", json=sale).json()["id"] == sold.json()["id"]
-    assert amount(client,6,item) == moscow + 2000
+    assert amount(client,7,item) == spb + 2000
     sale["request_key"] = str(uuid4())
     sale["lines"][0]["quantity"] = 100000
     assert client.post("/api/sales", json=sale).status_code == 409
-    assert amount(client,6,item) == moscow + 2000
+    assert amount(client,7,item) == spb + 2000
 
 
 def test_revoke_access_invalidates_existing_session(client):
-    login(client, "moscow")
+    login(client, "petersburg")
     cookie = client.cookies.get("factory_session")
     login(client, "admin")
-    assert client.delete("/api/access/4").status_code == 200
+    assert client.delete("/api/access/5").status_code == 200
     with TestClient(app, cookies={"factory_session":cookie}) as former:
         assert former.get("/api/workspace").status_code == 401
-    result = client.put("/api/access",json={"staff_id":4,"warehouse_id":6})
+    result = client.put("/api/access",json={"staff_id":5,"warehouse_id":7})
     assert result.status_code == 200
-    login(client, "moscow")
+    login(client, "petersburg")
 
 
 def test_raw_stock_draft_then_receipt(client):
@@ -165,10 +167,10 @@ def test_raw_stock_draft_then_receipt(client):
 
 def test_document_search_and_sales_summary_use_the_same_scope(client):
     login(client, "admin")
-    q = {"search":"шахматы москва","warehouse":6,"start":"2026-01-01","limit":3}
+    q = {"search":"шахматы санкт","warehouse":7,"start":"2026-01-01","limit":3}
     journal = client.get("/api/documents/sale",params=q).json()
     assert journal["total"] > 3
-    assert all(row["source_city"]=="Москва" for row in journal["rows"])
+    assert all(row["source_city"]=="Санкт-Петербург" for row in journal["rows"])
     summary = client.get("/api/sales-summary",params=q).json()
     assert summary["documents"] == journal["total"]
     assert len(summary["cities"]) == 1
@@ -180,7 +182,7 @@ def test_document_search_and_sales_summary_use_the_same_scope(client):
     assert round(sum(row[-1] for row in rows[1:])*100) == summary["total"]
     assert "filename*=UTF-8" in export.headers["Content-Disposition"]
 
-    login(client, "petersburg")
+    login(client, "yaroslavl")
     assert client.get("/api/documents/sale",params=q).json()["total"] == 0
     assert client.get("/api/sales-summary",params=q).json()["documents"] == 0
 
@@ -308,35 +310,35 @@ def test_role_boundaries_matrix(client):
 
 def test_access_reassignment_staff_stage_and_password_rotation(client):
     # 1. Warehouse reassignment invalidates old session and switches warehouse
-    login(client, "moscow")
+    login(client, "petersburg")
     old_cookie = client.cookies.get("factory_session")
     login(client, "admin")
-    assert client.put("/api/access", json={"staff_id": 4, "warehouse_id": 7}).status_code == 200
+    assert client.put("/api/access", json={"staff_id": 5, "warehouse_id": 8}).status_code == 200
     with TestClient(app, cookies={"factory_session": old_cookie}) as stale:
         assert stale.get("/api/workspace").status_code == 401
-    ws = login(client, "moscow")
-    assert [w["id"] for w in ws["warehouses"]] == [7]
+    ws = login(client, "petersburg")
+    assert [w["id"] for w in ws["warehouses"]] == [8]
 
     # 2. Moving regional keeper's staff stage off 'warehouse' revokes grant & session
-    moscow_cookie = client.cookies.get("factory_session")
+    spb_cookie = client.cookies.get("factory_session")
     login(client, "admin")
-    staff_info = client.get("/api/staff/4").json()["staff"]
-    assert client.put("/api/staff/4", json={
+    staff_info = client.get("/api/staff/5").json()["staff"]
+    assert client.put("/api/staff/5", json={
         "name": staff_info["name"], "stage": "office", "position": staff_info["position"],
         "hired_on": staff_info["hired_on"], "active": True,
     }).status_code == 200
-    with TestClient(app, cookies={"factory_session": moscow_cookie}) as stale:
+    with TestClient(app, cookies={"factory_session": spb_cookie}) as stale:
         assert stale.get("/api/workspace").status_code == 401
     client.cookies.clear()
-    assert client.post("/api/login", json={"email": "moscow@factory.local", "password": "Ivanovo!2026"}).status_code == 403
+    assert client.post("/api/login", json={"email": "petersburg@factory.local", "password": "Ivanovo!2026"}).status_code == 403
 
     # Restore staff stage and original warehouse grant
     login(client, "admin")
-    assert client.put("/api/staff/4", json={
+    assert client.put("/api/staff/5", json={
         "name": staff_info["name"], "stage": "warehouse", "position": staff_info["position"],
         "hired_on": staff_info["hired_on"], "active": True,
     }).status_code == 200
-    assert client.put("/api/access", json={"staff_id": 4, "warehouse_id": 6}).status_code == 200
+    assert client.put("/api/access", json={"staff_id": 5, "warehouse_id": 7}).status_code == 200
 
     # 3. Password change invalidates old sessions and keeps current session valid
     login(client, "moscow")
@@ -351,6 +353,89 @@ def test_access_reassignment_staff_stage_and_password_rotation(client):
     assert client.post("/api/login", json={"email": "moscow@factory.local", "password": "NewSecret!2026"}).status_code == 200
     # Restore default password
     assert client.post("/api/password", json={"old": "NewSecret!2026", "new": "Ivanovo!2026"}).status_code == 200
+
+
+def test_moscow_warehouse_strict_isolation(client):
+    # Moscow worker retains full access to its own isolated warehouse, stock, transfers & sales
+    ws_moscow = login(client, "moscow")
+    assert ws_moscow["user"]["warehouse_id"] == 6
+    assert ws_moscow["user"]["warehouse_isolated"] is True
+    assert [w["id"] for w in ws_moscow["warehouses"]] == [6]
+    moscow_stock_before = amount(client, 6, 100)
+    assert moscow_stock_before > 0
+    moscow_transfers = client.get("/api/documents/transfer?limit=5").json()["rows"]
+    assert moscow_transfers
+    moscow_transfer_id = moscow_transfers[0]["id"]
+    moscow_sale = client.post("/api/sales", json={
+        "payment": "card",
+        "request_key": str(uuid4()),
+        "lines": [{"item_id": 100, "quantity": 1}],
+        "memo": "Изолированная продажа Москва",
+    })
+    assert moscow_sale.status_code == 200, moscow_sale.text
+    moscow_sale_id = moscow_sale.json()["id"]
+    assert amount(client, 6, 100) == moscow_stock_before - 1000
+    assert client.get("/api/sales-summary").json()["documents"] >= 1
+
+    # NO Ivanovo role (even admin and accountant) or other regional warehouse can access Moscow data
+    for prefix in ("admin", "oksana", "master", "petersburg"):
+        ws = login(client, prefix)
+        assert all(w["id"] != 6 and w["city"] != "Москва" for w in ws["warehouses"])
+        assert client.get("/api/warehouses/6").status_code == 404
+        assert client.get("/api/warehouses/6?xlsx=true").status_code == 404
+        assert client.get("/api/warehouses/6/movements").status_code == 404
+        assert client.get("/api/warehouses/6/movements?xlsx=true").status_code == 404
+        assert client.get(f"/api/document/{moscow_sale_id}").status_code == 404
+        assert client.get(f"/api/document/{moscow_transfer_id}").status_code == 404
+
+    for prefix in ("admin", "oksana"):
+        ws = login(client, prefix)
+        assert all(p["id"] != 4 for p in ws["staff"])
+        assert all(p["id"] != 4 for p in client.get("/api/staff").json())
+        assert client.get("/api/staff/4").status_code == 404
+        assert client.put("/api/staff/4", json={
+            "name": "Анна Павлова", "stage": "office", "position": "Кладовщик",
+            "hired_on": "2024-01-01", "active": False,
+        }).status_code == 403
+        assert client.put("/api/payroll/adjustments", json={
+            "month": today()[:7], "staff_id": 4, "debt": "10",
+        }).status_code == 404
+        assert all(r["id"] != 4 for r in client.get("/api/payroll").json())
+        assert client.get("/api/documents/sale", params={"warehouse": 6}).json()["total"] == 0
+        assert client.get("/api/documents/sale", params={"search": "москва"}).json()["total"] == 0
+        assert client.get("/api/documents/transfer", params={"warehouse": 6}).json()["total"] == 0
+        assert client.get("/api/documents/transfer", params={"search": "москва"}).json()["total"] == 0
+        summary = client.get("/api/sales-summary").json()
+        assert all(c["id"] != 6 and c["city"] != "Москва" for c in summary["cities"])
+        assert client.get("/api/sales-summary", params={"warehouse": 6}).json()["documents"] == 0
+        opening = client.get("/api/document/1").json()
+        assert all(m["warehouse_id"] != 6 for m in opening["movements"])
+        assert client.post("/api/sales", json={
+            "warehouse_id": 6, "payment": "card", "request_key": str(uuid4()),
+            "lines": [{"item_id": 100, "quantity": 1}],
+        }).status_code == 404
+        assert client.post("/api/transfers", json={
+            "date": today(), "target_id": 6, "lines": [{"item_id": 100, "quantity": 1, "price": "1500"}],
+        }).status_code == 404
+        assert client.post("/api/receipts", json={
+            "date": today(), "supplier": "Тест", "reference": "МСК-1", "target_id": 6,
+            "lines": [{"item_id": 1, "quantity": 1, "price": "100"}],
+        }).status_code == 404
+        assert client.post("/api/reports", json={
+            "date": today(), "stage": "cut", "source_id": 6, "lines": [{"item_id": 100, "quantity": 1}],
+        }).status_code == 404
+
+    # Even admin cannot view, reassign, or revoke Moscow worker's access
+    login(client, "admin")
+    access_rows = client.get("/api/access").json()
+    assert all(r["staff_id"] != 4 and r["warehouse_id"] != 6 for r in access_rows)
+    assert client.put("/api/access", json={"staff_id": 5, "warehouse_id": 6}).status_code == 403
+    assert client.put("/api/access", json={"staff_id": 4, "warehouse_id": 7}).status_code == 403
+    assert client.delete("/api/access/4").status_code == 403
+
+    # Moscow worker session remains completely intact
+    ws_moscow_after = login(client, "moscow")
+    assert [w["id"] for w in ws_moscow_after["warehouses"]] == [6]
 
 
 def test_session_cookie_secure_flag_matches_transport(client, monkeypatch):
@@ -461,8 +546,9 @@ def test_report_custom_source_warehouse_and_correction(client):
 
     # Master cannot pick a regional warehouse as source_id
     login(client, "master")
-    forbidden = client.post("/api/reports/preview", json={**payload, "source_id": 6})
+    forbidden = client.post("/api/reports/preview", json={**payload, "source_id": 7})
     assert forbidden.status_code == 403
+    assert client.post("/api/reports/preview", json={**payload, "source_id": 6}).status_code == 404
 
 
 def test_overview_shows_first_of_month_drafts_and_posted_reports(client):

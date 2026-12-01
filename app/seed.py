@@ -58,7 +58,7 @@ def fill_regional_stock(db, day, at):
                 break
         if lines:
             dispatch = Transfer(date=day, target_id=warehouse, lines=lines, memo="Пополнение базового ассортимента")
-            document = save_transfer(db, dispatch, 2, at=at)
+            document = save_transfer(db, dispatch, 2, at=at, allow_isolated=True)
             send_transfer(db, document, 2, at=at, historical=True)
             receive_transfer(db, document, warehouse - 3, at=at)
 
@@ -69,16 +69,16 @@ def seed(db):
     random = Random(420183)
     end = date.fromisoformat(today())
     start = min(date(2025, 1, 1), end.replace(day=1))
-    db.executemany("INSERT INTO warehouses VALUES(?,?,?,?,?)", [
-        (1, "Склад сырья", "Иваново", "Промышленная площадка · корпус 1", "raw"),
-        (2, "Склад кроя", "Иваново", "Производство · раскройный цех", "cut"),
-        (3, "Склад пошива", "Иваново", "Производство · швейный цех", "sew"),
-        (4, "Склад упаковки", "Иваново", "Производство · участок упаковки", "pack"),
-        (5, "Склад готовой продукции", "Иваново", "Промышленная площадка · корпус 2", "finished"),
-        (6, "Региональный склад", "Москва", "Капотня · складской комплекс", "regional"),
-        (7, "Региональный склад", "Санкт-Петербург", "Фрунзенский район · складской комплекс", "regional"),
-        (8, "Региональный склад", "Ярославль", "Фрунзенский район · распределительный склад", "regional"),
-        (9, "Региональный склад", "Нижний Новгород", "Канавинский район · распределительный склад", "regional"),
+    db.executemany("INSERT INTO warehouses(id,name,city,address,kind,isolated) VALUES(?,?,?,?,?,?)", [
+        (1, "Склад сырья", "Иваново", "Промышленная площадка · корпус 1", "raw", 0),
+        (2, "Склад кроя", "Иваново", "Производство · раскройный цех", "cut", 0),
+        (3, "Склад пошива", "Иваново", "Производство · швейный цех", "sew", 0),
+        (4, "Склад упаковки", "Иваново", "Производство · участок упаковки", "pack", 0),
+        (5, "Склад готовой продукции", "Иваново", "Промышленная площадка · корпус 2", "finished", 0),
+        (6, "Региональный склад", "Москва", "Капотня · складской комплекс", "regional", 1),
+        (7, "Региональный склад", "Санкт-Петербург", "Фрунзенский район · складской комплекс", "regional", 0),
+        (8, "Региональный склад", "Ярославль", "Фрунзенский район · распределительный склад", "regional", 0),
+        (9, "Региональный склад", "Нижний Новгород", "Канавинский район · распределительный склад", "regional", 0),
     ])
     people = [
         ("Оксана Евгеньевна", "office", "Главный бухгалтер"), ("Ирина Воронова", "office", "Администратор"),
@@ -193,7 +193,7 @@ def seed(db):
                     shipment = [ItemLine(item_id=pid,quantity=min(qty-12,random.randint(17,42)),price=random.choice([1120,1250,1420,1580]))
                                 for pid,qty in random.sample(ranked,min(len(ranked),random.randint(3,5)))]
                     ship = Transfer(date=day,target_id=w,lines=shipment,memo="Пополнение запаса по ассортименту")
-                    tid = save_transfer(db,ship,2,at=timestamp(day,16,45))
+                    tid = save_transfer(db,ship,2,at=timestamp(day,16,45),allow_isolated=True)
                     send_transfer(db,tid,2,timestamp(day,16,53),historical=True)
                     if day == end and w==6:
                         receive_transfer(db,tid,w-3,timestamp(day,17,3))
@@ -215,7 +215,7 @@ def seed(db):
                   "prepared":12 if stage=="pack" else 0,"assignments":[]}]
         save_report(db,Report(date=end,stage=stage,lines=lines,memo="Сверка выработки с журналом участка"),2,
                     at=timestamp(end,19,30),historical=True)
-    save_transfer(db,Transfer(date=end,target_id=6,memo="Поставка к следующей смене",lines=[{"item_id":100,"quantity":18,"price":1120}]),2,at=timestamp(end,19,40))
+    save_transfer(db,Transfer(date=end,target_id=7,memo="Поставка к следующей смене",lines=[{"item_id":100,"quantity":18,"price":1120}]),2,at=timestamp(end,19,40))
     month = start.replace(day=1)
     while month <= end:
         db.execute("INSERT INTO overhead VALUES(?,?,?)",(str(month)[:7],random.randint(85_000,165_000)*100,"Электроэнергия, обслуживание оборудования и расходы цехов"))

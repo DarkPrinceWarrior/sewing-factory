@@ -20,7 +20,7 @@ WAREHOUSES = {"raw": 1, "cut": 2, "sew": 3, "pack": 4, "finished": 5}
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS warehouses (
     id INTEGER PRIMARY KEY, name TEXT NOT NULL, city TEXT NOT NULL, address TEXT NOT NULL,
-    kind TEXT NOT NULL, UNIQUE(name, city)
+    kind TEXT NOT NULL, isolated INTEGER NOT NULL DEFAULT 0, UNIQUE(name, city)
 );
 CREATE TABLE IF NOT EXISTS items (
     id INTEGER PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('raw','product')), sku TEXT NOT NULL UNIQUE,
@@ -123,6 +123,12 @@ CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 
 def migrate(db):
     """Idempotent schema migration for existing SQLite databases."""
+    wh_cols = {row["name"] for row in db.execute("PRAGMA table_info(warehouses)")}
+    if "isolated" not in wh_cols:
+        db.execute("ALTER TABLE warehouses ADD COLUMN isolated INTEGER NOT NULL DEFAULT 0")
+    for row in db.execute("SELECT id, city FROM warehouses WHERE kind = 'regional' AND isolated = 0").fetchall():
+        if search_text(row["city"]) == "москва":
+            db.execute("UPDATE warehouses SET isolated = 1 WHERE id = ?", (row["id"],))
     staff_cols = {row["name"] for row in db.execute("PRAGMA table_info(staff)")}
     if "travel_eligible" not in staff_cols:
         db.execute("ALTER TABLE staff ADD COLUMN travel_eligible INTEGER NOT NULL DEFAULT 0")

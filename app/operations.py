@@ -190,6 +190,8 @@ def save_report(db, payload, actor, doc_id=None, at=None, historical=False, role
         check_period(db, day)
     source_wh = payload.source_id or WAREHOUSES["raw"]
     place = required(db, "warehouses", source_wh)
+    if place["isolated"]:
+        raise RuleViolation("Склад не найден", 404)
     if role == "master" and place["kind"] == "regional":
         raise RuleViolation("Выбранный склад недоступен для мастера смены", 403)
     if doc_id is None:
@@ -279,7 +281,9 @@ def correct_report(db, doc_id, actor, reason):
 def save_receipt(db, payload, actor, at=None, historical=False, post=True, doc_id=None):
     at = at or now()
     target_wh = payload.target_id or WAREHOUSES["raw"]
-    required(db, "warehouses", target_wh)
+    place = required(db, "warehouses", target_wh)
+    if place["isolated"]:
+        raise RuleViolation("Склад не найден", 404)
     if not historical:
         check_period(db, payload.date)
         existing=record(db,"""
@@ -308,15 +312,19 @@ def save_receipt(db, payload, actor, at=None, historical=False, post=True, doc_i
     return doc_id
 
 
-def save_transfer(db, payload, actor, doc_id=None, at=None):
+def save_transfer(db, payload, actor, doc_id=None, at=None, allow_isolated=False):
     at = at or now()
     target = required(db, "warehouses", payload.target_id)
     if target["kind"] != "regional":
         raise RuleViolation("Выберите региональный склад", 422)
+    if target["isolated"] and not allow_isolated:
+        raise RuleViolation("Склад не найден", 404)
     if doc_id is None:
         doc_id = new_document(db, "transfer", str(payload.date), actor, at, source_id=WAREHOUSES["finished"], target_id=target["id"], memo=payload.memo)
     else:
         doc = get_document(db, doc_id, "transfer")
+        if not allow_isolated and required(db, "warehouses", doc["target_id"])["isolated"]:
+            raise RuleViolation("Документ не найден", 404)
         if doc["status"] != "draft":
             raise RuleViolation("Редактировать можно только черновик перемещения")
         db.execute("DELETE FROM lines WHERE doc_id=?", (doc_id,))
@@ -329,6 +337,8 @@ def save_transfer(db, payload, actor, doc_id=None, at=None):
 def send_transfer(db, doc_id, actor, at=None, historical=False):
     at = at or now()
     doc = get_document(db, doc_id, "transfer")
+    if not historical and required(db, "warehouses", doc["target_id"])["isolated"]:
+        raise RuleViolation("Документ не найден", 404)
     if doc["status"] != "draft":
         raise RuleViolation("Отправка уже зарегистрирована")
     if not historical:
