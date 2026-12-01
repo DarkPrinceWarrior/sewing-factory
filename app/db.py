@@ -25,7 +25,8 @@ CREATE TABLE IF NOT EXISTS warehouses (
 CREATE TABLE IF NOT EXISTS items (
     id INTEGER PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('raw','product')), sku TEXT NOT NULL UNIQUE,
     name TEXT NOT NULL, size TEXT NOT NULL DEFAULT '', unit TEXT NOT NULL,
-    category TEXT NOT NULL, price INTEGER NOT NULL CHECK(price >= 0)
+    category TEXT NOT NULL, price INTEGER NOT NULL CHECK(price >= 0),
+    isolated_warehouse_id INTEGER REFERENCES warehouses(id)
 );
 CREATE TABLE IF NOT EXISTS staff (
     id INTEGER PRIMARY KEY, name TEXT NOT NULL, stage TEXT NOT NULL, position TEXT NOT NULL,
@@ -138,6 +139,9 @@ def migrate(db):
     if "name" not in spec_cols:
         db.execute("ALTER TABLE specs ADD COLUMN name TEXT NOT NULL DEFAULT ''")
     db.execute("UPDATE specs SET name = 'Спецификация ' || version WHERE TRIM(COALESCE(name, '')) = ''")
+    item_cols = {row["name"] for row in db.execute("PRAGMA table_info(items)")}
+    if "isolated_warehouse_id" not in item_cols:
+        db.execute("ALTER TABLE items ADD COLUMN isolated_warehouse_id INTEGER REFERENCES warehouses(id)")
     db.execute("INSERT OR IGNORE INTO settings(key, value) VALUES ('loader_rate', '6000')")
 
 

@@ -154,5 +154,21 @@ class Product(Recipe):
     price: Money
 
 
+class RegionalProduct(BaseModel):
+    sku: Annotated[str, StringConstraints(strip_whitespace=True, max_length=60)] = ""
+    name: Short
+    size: Annotated[str, StringConstraints(strip_whitespace=True, max_length=180)] = ""
+    category: Annotated[str, StringConstraints(strip_whitespace=True, max_length=180)] = "Постельное бельё"
+    price: Money
+
+
+class RegionalIntake(BaseModel):
+    date: date
+    supplier: Annotated[str, StringConstraints(strip_whitespace=True, max_length=180)] | None = "Поступление"
+    reference: Annotated[str, StringConstraints(strip_whitespace=True, max_length=180)] | None = ""
+    memo: Memo = ""
+    lines: Annotated[list[ItemLine], Field(min_length=1, max_length=100)]
+
+
 class Correction(BaseModel):
     reason: Short

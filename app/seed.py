@@ -117,13 +117,19 @@ def seed(db):
     for warehouse, user in enumerate(range(3,7),6):
         db.execute("INSERT INTO grants VALUES(?,?,?,1)", (user,warehouse,timestamp(start,8)))
     for mid,(name,unit,category,cost) in enumerate(MATERIALS,1):
-        db.execute("INSERT INTO items VALUES(?,?,?,?,?,?,?,?)", (mid,"raw",f"МТ-{mid:03}",name,"",unit,category,cost))
+        db.execute(
+            "INSERT INTO items(id,kind,sku,name,size,unit,category,price) VALUES(?,?,?,?,?,?,?,?)",
+            (mid,"raw",f"МТ-{mid:03}",name,"",unit,category,cost),
+        )
     products = []
     for ix, (name, fabric, price) in enumerate(MODELS):
         for sx,size in enumerate(SIZES):
             pid = 100 + ix*3+sx
             products.append(pid)
-            db.execute("INSERT INTO items VALUES(?,?,?,?,?,?,?,?)",(pid,"product",f"КПБ-{ix+1:02}{sx+1}",name,size,"компл.","Постельное бельё",(price+sx*250)*100))
+            db.execute(
+                "INSERT INTO items(id,kind,sku,name,size,unit,category,price) VALUES(?,?,?,?,?,?,?,?)",
+                (pid,"product",f"КПБ-{ix+1:02}{sx+1}",name,size,"компл.","Постельное бельё",(price+sx*250)*100),
+            )
             norms = [
                 {"item_id":fabric,"stage":"cut","quantity":Decimal("6.40")+Decimal("0.48")*sx+Decimal("0.03")*ix},
                 {"item_id":5 if ix%2==0 else 6,"stage":"sew","quantity":78+sx*7},

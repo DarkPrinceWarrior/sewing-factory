@@ -372,7 +372,16 @@ export function WarehouseDetail({id, regional = false}) {
                     <Button kind="primary" to="/sales/new?warehouse=5">Новая продажа</Button>
                   </div>
                 )}
-                {regional && <Button kind="primary" to="/sales/new">Новая продажа</Button>}
+                {regional && (
+                  ws.user.warehouse_isolated ? (
+                    <div className="action-pair">
+                      <Button kind="secondary" to="/regional/intake">Приход на склад</Button>
+                      <Button kind="primary" to="/sales/new">Новая продажа</Button>
+                    </div>
+                  ) : (
+                    <Button kind="primary" to="/sales/new">Новая продажа</Button>
+                  )
+                )}
               </>
             }
           >
@@ -462,7 +471,12 @@ function StockHistory({id, items, material}) {
 
   function moveUrl(row) {
     if (row.kind === 'opening' || (user.role === 'master' && row.kind !== 'report')) return null
-    return regional ? (row.kind === 'transfer' ? '/receiving/' : '/sales/') + row.doc_id : documentPath(row)
+    if (regional) {
+      if (row.kind === 'transfer') return '/receiving/' + row.doc_id
+      if (row.kind === 'receipt') return '/regional/receipts/' + row.doc_id
+      return '/sales/' + row.doc_id
+    }
+    return documentPath(row)
   }
 
   function moveLink(row) {
@@ -503,7 +517,7 @@ function StockHistory({id, items, material}) {
               columns={[
                 {label: 'Дата и время', mobileSubtitle: true, cell: r => nowrap(dateTime(r.happened_at))},
                 {label: 'Документ', primary: true, cell: moveLink},
-                {label: 'Операция', mobileFull: true, cell: r => movementName[r.operation] || r.operation},
+                {label: 'Операция', mobileFull: true, cell: r => (regional && r.operation === 'receipt' ? 'Приход на склад' : movementName[r.operation]) || r.operation},
                 ...(!material ? [{label: 'Товар', mobileFull: true, cell: itemText}] : []),
                 {
                   label: 'Приход',
@@ -1076,16 +1090,34 @@ function WarehouseAccess({grant, setGrant}) {
 const emptyLine = (key) => ({key, item_id: '', quantity: 1, price: ''})
 const makeLines = (rows) => rows.map((l, i) => ({key: i, item_id: l.item_id, quantity: l.quantity / 1000, price: String(l.price / 100)}))
 
-function TransactionLines({lines, setLines, items, mode, onAddMaterial}) {
+function makeRequestKey() {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID()
+  }
+  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-'
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    const bytes = new Uint8Array(32)
+    crypto.getRandomValues(bytes)
+    return Array.from(bytes, b => chars[b % chars.length]).join('')
+  }
+  let out = ''
+  for (let i = 0; i < 32; i++) out += chars[Math.floor(Math.random() * chars.length)]
+  return out
+}
+
+function TransactionLines({lines, setLines, items, mode, onAddMaterial, onAddProduct}) {
   const isMobile = useIsMobile(768)
   const sale = mode === 'sale'
   const receipt = mode === 'receipt'
-  const stocked = !receipt
+  const intake = mode === 'regional-intake'
+  const stocked = !receipt && !intake
   function setLine(key, props) { setLines(lines.map(l => l.key === key ? {...l, ...props} : l)) }
   function add() { setLines([...lines, emptyLine(Math.max(-1, ...lines.map(l => l.key)) + 1)]) }
   const used = lines.map(l => l.item_id)
   const availableCount = items.filter(i => !stocked || i.quantity > 0).length
   const canAddLine = receipt || lines.length < availableCount
+  const onAddItem = onAddMaterial || onAddProduct
+  const addItemLabel = onAddProduct ? 'Новое изделие' : 'Новый материал'
 
   return (
     <div className="transaction-lines">
@@ -1095,7 +1127,7 @@ function TransactionLines({lines, setLines, items, mode, onAddMaterial}) {
         const lineSum = Math.round((Number(l.price) || 0) * Number(l.quantity || 0) * 100)
         return (
           <div className={'transaction-line' + (lines.length > 1 ? ' can-remove' : '')} key={l.key}>
-            <Field label={receipt ? 'Материал' : 'Товар'}>
+            <Field label={receipt ? 'Материал' : intake ? 'Изделие' : 'Товар'}>
               <SearchPicker
                 required
                 value={l.item_id}
@@ -1108,7 +1140,9 @@ function TransactionLines({lines, setLines, items, mode, onAddMaterial}) {
                     false,
                     stocked
                       ? `${i.sku} · ост. ${qty(i.quantity)} ${i.unit}${sale ? ' · ' + money(i.price) : ''}`
-                      : `${i.sku} · ${i.unit}`
+                      : intake
+                        ? `${i.sku} · ${i.unit}${i.price ? ' · ' + money(i.price) : ''}`
+                        : `${i.sku} · ${i.unit}`
                   ])}
                 onChange={e => {
                   const id = Number(e.target.value)
@@ -1146,15 +1180,15 @@ function TransactionLines({lines, setLines, items, mode, onAddMaterial}) {
                 />
               )}
             </Field>
-            <Field label={sale ? 'Цена за комплект, ₽' : mode === 'transfer' ? 'Цена строки за ед., ₽' : 'Стоимость за ед., ₽'}>
+            <Field label={sale ? 'Цена за комплект, ₽' : mode === 'transfer' ? 'Цена строки за ед., ₽' : intake ? 'Цена за ед., ₽' : 'Стоимость за ед., ₽'}>
               <input
-                required
+                required={!intake}
                 type="number"
                 inputMode="decimal"
                 step=".01"
-                min=".01"
+                min={intake ? '0' : '.01'}
                 max="20000000"
-                placeholder="Цена, ₽"
+                placeholder={intake ? '0' : 'Цена, ₽'}
                 value={l.price}
                 onChange={e => setLine(l.key, {price: e.target.value})}
               />
@@ -1175,17 +1209,17 @@ function TransactionLines({lines, setLines, items, mode, onAddMaterial}) {
           </div>
         )
       })}
-      {(canAddLine || (receipt && onAddMaterial)) && (
-        canAddLine && receipt && onAddMaterial ? (
+      {(canAddLine || onAddItem) && (
+        canAddLine && onAddItem ? (
           <div className="action-pair">
             <Button onClick={add}>Добавить позицию</Button>
-            <Button kind="secondary" onClick={onAddMaterial}>Новый материал</Button>
+            <Button kind="secondary" onClick={onAddItem}>{addItemLabel}</Button>
           </div>
         ) : (
           <div className="form-flat-section">
             <div className="left-actions">
               {canAddLine && <Button onClick={add}>Добавить позицию</Button>}
-              {receipt && onAddMaterial && <Button kind="secondary" onClick={onAddMaterial}>Новый материал</Button>}
+              {onAddItem && <Button kind="secondary" onClick={onAddItem}>{addItemLabel}</Button>}
             </div>
           </div>
         )
@@ -1222,7 +1256,7 @@ function TransactionEditor({mode, document, inventory, initialSaleWarehouse}) {
   const [lines, setLines] = useState(() => document ? makeLines(document.lines) : [emptyLine(0)])
   const [extraMaterials, setExtraMaterials] = useState([])
   const [newMaterialOpen, setNewMaterialOpen] = useState(false)
-  const [requestKey] = useState(() => crypto.randomUUID())
+  const [requestKey] = useState(() => makeRequestKey())
   const [pending, setPending] = useState('')
   const state = useAction()
 
@@ -1261,6 +1295,8 @@ function TransactionEditor({mode, document, inventory, initialSaleWarehouse}) {
     const i = items.find(x => x.id === l.item_id)
     return i && Number(l.quantity || 0) > i.quantity / 1000
   })
+  const emptyStocked = (sale && (!saleInventory.data || items.filter(i => i.quantity > 0).length === 0)) ||
+    (!sale && !receipt && items.filter(i => i.quantity > 0).length === 0)
 
   function handleMaterialCreated(created) {
     setExtraMaterials(prev => [...prev.filter(m => m.id !== created.id), created])
@@ -1318,7 +1354,7 @@ function TransactionEditor({mode, document, inventory, initialSaleWarehouse}) {
           className="document-form"
           onSubmit={e => {
             e.preventDefault()
-            if (hasOverdraw) return
+            if (hasOverdraw || emptyStocked) return
             if (sale || (receipt && e.nativeEvent.submitter?.value !== 'draft')) setPending('post')
             else if (e.nativeEvent.submitter?.value === 'send') setPending('send')
             else state.run(() => submit(false))
@@ -1403,6 +1439,8 @@ function TransactionEditor({mode, document, inventory, initialSaleWarehouse}) {
                   </>
                 )}
               </Guard>
+            ) : !receipt && items.filter(i => i.quantity > 0).length === 0 ? (
+              <p className="inline-note info">На складе готовой продукции пока нет остатков для перемещения.</p>
             ) : (
               <TransactionLines
                 mode={mode}
@@ -1470,7 +1508,7 @@ function TransactionEditor({mode, document, inventory, initialSaleWarehouse}) {
             <Button
               type="submit"
               kind={document && !receipt ? 'secondary' : 'primary'}
-              disabled={state.busy || hasOverdraw || (sale && (!saleInventory.data || items.filter(i => i.quantity > 0).length === 0))}
+              disabled={state.busy || hasOverdraw || emptyStocked}
             >
               {sale ? 'Проверить продажу' : receipt ? 'Принять на склад' : 'Сохранить черновик'}
             </Button>
@@ -1503,7 +1541,7 @@ function TransactionEditor({mode, document, inventory, initialSaleWarehouse}) {
             form={formId}
             value={document && !receipt ? 'send' : undefined}
             kind="primary"
-            disabled={state.busy || hasOverdraw || (sale && (!saleInventory.data || items.filter(i => i.quantity > 0).length === 0))}
+            disabled={state.busy || hasOverdraw || emptyStocked}
           >
             {sale
               ? 'Проверить продажу'
@@ -1537,6 +1575,238 @@ function TransactionEditor({mode, document, inventory, initialSaleWarehouse}) {
   )
 }
 
+function NewRegionalProductDialog({close, done}) {
+  const model = useAction()
+  const toast = useToast()
+  const formId = useId()
+  const [data, set] = useState({
+    name: '',
+    size: '',
+    category: 'Постельное бельё',
+    price: '',
+    sku: ''
+  })
+
+  return (
+    <Dialog
+      title="Новое изделие"
+      closeDisabled={model.busy}
+      close={close}
+      footer={<FormActions form={formId} busy={model.busy} cancel={close} submit="Создать изделие"/>}
+    >
+      <form
+        id={formId}
+        onSubmit={e => {
+          e.preventDefault()
+          model.run(async () => {
+            const created = await api('/regional/products', 'POST', {
+              name: data.name.trim(),
+              size: data.size.trim(),
+              category: data.category.trim() || 'Постельное бельё',
+              price: Number(data.price),
+              sku: data.sku.trim()
+            })
+            toast.success('Изделие «' + created.name + '» добавлено')
+            done(created)
+          })
+        }}
+      >
+        <div className="form-grid">
+          <Field label="Название" wide>
+            <input required value={data.name} onChange={input(set, 'name')} maxLength="180" placeholder="Например: Сатин Люкс"/>
+          </Field>
+          <Field label="Размер">
+            <input value={data.size} onChange={input(set, 'size')} maxLength="180" placeholder="Например: Евро"/>
+          </Field>
+          <Field label="Категория">
+            <input value={data.category} onChange={input(set, 'category')} maxLength="180" placeholder="Постельное бельё"/>
+          </Field>
+          <Field label="Розничная цена, ₽">
+            <input required type="number" inputMode="decimal" min=".01" step=".01" max="20000000" value={data.price} onChange={input(set, 'price')} placeholder="Например: 2500"/>
+          </Field>
+          <Field label="Артикул (необязательно)" help="Если оставить пустым, артикул MSK-XXX сформируется автоматически.">
+            <input value={data.sku} onChange={input(set, 'sku')} maxLength="60" placeholder="Например: MSK-001"/>
+          </Field>
+        </div>
+        <ErrorBox error={model.error}/>
+      </form>
+    </Dialog>
+  )
+}
+
+export function RegionalIntake() {
+  const ws = useWorkspace()
+  const toast = useToast()
+  const formId = useId()
+  const [day, setDay] = useState(ws.today)
+  const [supplier, setSupplier] = useState('')
+  const [reference, setReference] = useState('')
+  const [memo, setMemo] = useState('')
+  const [lines, setLines] = useState([emptyLine(0)])
+  const [extraProducts, setExtraProducts] = useState([])
+  const [newProductOpen, setNewProductOpen] = useState(false)
+  const [confirmOpen, setConfirmOpen] = useState(false)
+
+  if (ws.user.role !== 'regional' || !ws.user.warehouse_isolated) {
+    return <ErrorBox error="Раздел недоступен для вашей роли."/>
+  }
+
+  const products = [
+    ...ws.items.filter(i => !i.kind || i.kind === 'product'),
+    ...extraProducts.filter(p => !ws.items.some(i => i.id === p.id))
+  ]
+  const totalValue = lines.reduce((s, l) => s + Math.round((Number(l.price) || 0) * Number(l.quantity || 0) * 100), 0)
+  const hasSelectedLine = lines.some(l => l.item_id)
+
+  function handleProductCreated(created) {
+    setExtraProducts(prev => [...prev.filter(p => p.id !== created.id), created])
+    setLines(prev => {
+      const priceVal = created.price ? String(created.price / 100) : ''
+      const emptyIdx = prev.findIndex(l => !l.item_id)
+      if (emptyIdx >= 0) {
+        return prev.map((l, idx) => idx === emptyIdx ? {...l, item_id: created.id, quantity: 1, price: priceVal} : l)
+      }
+      const nextKey = Math.max(-1, ...prev.map(l => l.key)) + 1
+      return [...prev, {key: nextKey, item_id: created.id, quantity: 1, price: priceVal}]
+    })
+    ws.refresh()
+    setNewProductOpen(false)
+  }
+
+  async function submit() {
+    const payload = {
+      date: day,
+      supplier: supplier.trim() || 'Поступление',
+      reference: reference.trim(),
+      memo: memo.trim(),
+      lines: payloadLines(lines)
+    }
+    const response = await api('/regional/intake', 'POST', payload)
+    ws.refresh()
+    setConfirmOpen(false)
+    toast.success('Приход ' + response.code + ' проведён')
+    go('/regional/receipts/' + response.id)
+  }
+
+  return (
+    <Page
+      title="Приход на склад"
+      subtitle={ws.user.warehouse_name + ' · ' + ws.user.city + ' · ' + dayText(day)}
+    >
+      <Section title="Поступление товаров">
+        <div className="form-flat">
+          <form
+            id={formId}
+            className="document-form"
+            onSubmit={e => {
+              e.preventDefault()
+              if (hasSelectedLine) setConfirmOpen(true)
+            }}
+          >
+            <div className="form-grid route-fields">
+              <Field label="Дата прихода">
+                <DateControl
+                  required
+                  value={day}
+                  max={ws.today}
+                  onChange={e => { if (e.target.value) setDay(e.target.value) }}
+                />
+              </Field>
+              <Field label="Поставщик (необязательно)">
+                <input
+                  value={supplier}
+                  onChange={e => setSupplier(e.target.value)}
+                  maxLength="180"
+                  placeholder="Поступление"
+                />
+              </Field>
+              <Field label="Номер накладной (необязательно)">
+                <input
+                  value={reference}
+                  onChange={e => setReference(e.target.value)}
+                  maxLength="180"
+                  placeholder="Например: УПД № 15"
+                />
+              </Field>
+            </div>
+
+            <div className="form-flat-section">
+              {products.length === 0 ? (
+                <div style={{display: 'grid', gap: 12}}>
+                  <p className="inline-note info">
+                    В каталоге пока нет изделий. Добавьте первое изделие, чтобы оформить приход на склад.
+                  </p>
+                  <div className="left-actions">
+                    <Button kind="primary" onClick={() => setNewProductOpen(true)}>Новое изделие</Button>
+                  </div>
+                </div>
+              ) : (
+                <TransactionLines
+                  mode="regional-intake"
+                  lines={lines}
+                  setLines={setLines}
+                  items={products}
+                  onAddProduct={() => setNewProductOpen(true)}
+                />
+              )}
+            </div>
+
+            <div className="document-total">
+              <span>Всего по документу</span>
+              <strong>{money(totalValue)}</strong>
+            </div>
+
+            <div className="form-flat-section">
+              <Field label="Комментарий (необязательно)">
+                <textarea
+                  rows="2"
+                  maxLength="500"
+                  value={memo}
+                  placeholder="Примечание к приходу на склад"
+                  onChange={e => setMemo(e.target.value)}
+                />
+              </Field>
+            </div>
+
+            <div className="action-row desktop-form-actions">
+              <Button className="push-left" to="/regional">Отмена</Button>
+              <Button type="submit" kind="primary" disabled={!hasSelectedLine}>
+                Принять на склад
+              </Button>
+            </div>
+          </form>
+        </div>
+      </Section>
+
+      <div className="mobile-sticky-bar">
+        <div className="mobile-sticky-summary">
+          <span>Всего</span>
+          <strong>{money(totalValue)}</strong>
+        </div>
+        <div className="mobile-sticky-actions">
+          <Button type="submit" form={formId} kind="primary" disabled={!hasSelectedLine}>
+            Принять на склад
+          </Button>
+        </div>
+      </div>
+
+      {newProductOpen && (
+        <NewRegionalProductDialog close={() => setNewProductOpen(false)} done={handleProductCreated}/>
+      )}
+
+      {confirmOpen && (
+        <Confirm
+          close={() => setConfirmOpen(false)}
+          title="Провести приход на склад?"
+          text={'Позиции будут зачислены на склад «' + ws.user.warehouse_name + ' · ' + ws.user.city + '».'}
+          action={submit}
+          submit="Принять на склад"
+        />
+      )}
+    </Page>
+  )
+}
+
 function DocumentView({d}) {
   const ws = useWorkspace()
   const toast = useToast()
@@ -1546,7 +1816,7 @@ function DocumentView({d}) {
   const sale = d.kind === 'sale', transfer = d.kind === 'transfer', receipt = d.kind === 'receipt'
   const canReceive = regional && transfer && d.status === 'in_transit'
   const showBookValue = transfer && !regional && d.status !== 'draft'
-  const title = (sale ? 'Продажа' : transfer ? (regional ? 'Приёмка' : 'Перемещение') : 'Поступление сырья') + ' ' + d.code
+  const title = (sale ? 'Продажа' : transfer ? (regional ? 'Приёмка' : 'Перемещение') : (regional ? 'Приход на склад' : 'Поступление сырья')) + ' ' + d.code
   const at = useRemote(canReceive ? '/warehouses/' + ws.user.warehouse_id : null)
 
   const details = sale
@@ -1564,7 +1834,7 @@ function DocumentView({d}) {
         ]
       : [
           ['Поставщик', d.supplier],
-          ['Накладная', d.reference],
+          ['Накладная', d.reference || '—'],
           ['Склад', d.target_name + (d.target_city ? ' · ' + d.target_city : '')]
         ]
 
@@ -1584,17 +1854,17 @@ function DocumentView({d}) {
           ]
         : [
             {label: 'Поставщик', value: d.supplier, full: true},
-            {label: 'Накладная', value: d.reference},
+            {label: 'Накладная', value: d.reference || '—'},
             {label: 'Склад', value: d.target_name + (d.target_city ? ' · ' + d.target_city : '')}
           ]),
     ...(d.memo ? [{label: 'Комментарий', value: d.memo, full: true}] : [])
   ]
 
   const lineColumns = [
-    {label: receipt ? 'Материал' : 'Изделие', primary: true, cell: r => r.name},
-    ...(!receipt ? [{label: 'Размер', mobileSubtitle: true, cell: r => nowrap(r.size)}] : []),
+    {label: receipt && !regional ? 'Материал' : 'Изделие', primary: true, cell: r => r.name},
+    ...((!receipt || regional) ? [{label: 'Размер', mobileSubtitle: true, cell: r => nowrap(r.size || '—')}] : []),
     {label: 'Количество', align: 'right', cell: r => qty(r.quantity) + ' ' + r.unit},
-    {label: sale ? 'Цена за ед.' : transfer ? 'Цена строки за ед.' : 'Стоимость за ед.', align: 'right', cell: r => money(r.price)},
+    {label: sale || (receipt && regional) ? 'Цена за ед.' : transfer ? 'Цена строки за ед.' : 'Стоимость за ед.', align: 'right', cell: r => money(r.price)},
     {label: 'Сумма', align: 'right', mobileAccent: true, cell: r => <strong>{money(Math.round(r.price * r.quantity / 1000))}</strong>},
     ...(showBookValue ? [{label: 'Учётная стоимость', align: 'right', mobileFull: !at.data, cell: r => money(r.book_value)}] : []),
     ...(at.data ? [{
@@ -1618,11 +1888,11 @@ function DocumentView({d}) {
         <div className="doc-view-flat print-document">
           <DataCard
             className="doc-view-head-card"
-            title={sale ? 'Детали продажи' : transfer ? 'Маршрут перемещения' : 'Реквизиты поступления'}
+            title={sale ? 'Детали продажи' : transfer ? 'Маршрут перемещения' : (regional ? 'Реквизиты прихода' : 'Реквизиты поступления')}
             badge={<Status value={d.status} label={sale ? 'Оформлена' : undefined}/>}
             items={mobileDetailItems}
           />
-          <Section title={sale ? 'Товары продажи' : transfer ? 'Товары отправки' : 'Товары поступления'}>
+          <Section title={sale ? 'Товары продажи' : transfer ? 'Товары отправки' : (regional ? 'Товары прихода' : 'Товары поступления')}>
             <Table
               rows={d.lines}
               label={sale ? 'Товары продажи' : 'Товары документа'}
@@ -1648,7 +1918,7 @@ function DocumentView({d}) {
       ) : (
         <Card
           className="print-document"
-          title={sale ? 'Документ о продаже' : transfer ? 'Товары отправки' : 'Товары поступления'}
+          title={sale ? 'Документ о продаже' : transfer ? 'Товары отправки' : (regional ? 'Товары прихода' : 'Товары поступления')}
           actions={<Status value={d.status} label={sale ? 'Оформлена' : undefined}/>}
         >
           {receipt || !sale

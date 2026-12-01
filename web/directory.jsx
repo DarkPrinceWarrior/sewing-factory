@@ -1686,6 +1686,7 @@ export function Payroll() {
   const [addingAdj, setAddingAdj] = useState(false)
 
   const month = (filters.start || today).slice(0, 7)
+  const visibleRows = (request.data || []).filter(r => matchesSearch(filters.search, r.name, r.position, r.memo))
 
   const columns = [
     {
@@ -1753,9 +1754,11 @@ export function Payroll() {
       title="Зарплата"
       subtitle={'Ведомость начислений и удержаний · ' + monthText(month)}
       actions={
-        <Download path="/payroll" options={filters} disabled={request.loading || !!request.error}>
-          Скачать ведомость
-        </Download>
+        visibleRows.length > 0 && (
+          <Download path="/payroll" options={filters} disabled={request.loading || !!request.error}>
+            Скачать ведомость
+          </Download>
+        )
       }
     >
       <Guard request={request}>

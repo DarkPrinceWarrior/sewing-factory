@@ -45,6 +45,8 @@ def document_scope(user, kind):
             return "d.status IN ('in_transit','received') AND d.target_id=?", [depot]
         if kind == "sale":
             return "d.source_id=?", [depot]
+        if kind == "receipt" and user.get("warehouse_isolated"):
+            return "d.target_id=?", [depot]
         raise RuleViolation("Раздел недоступен для регионального склада", 403)
     if role == "master" and kind not in ("report","opening"):
         raise RuleViolation("Операция недоступна для мастера смены", 403)
@@ -59,8 +61,11 @@ def document_scope(user, kind):
 
 def guard_document(user, doc, db=None):
     if user["role"] == "regional":
-        allowed = (doc["kind"]=="transfer" and doc["status"] in {"in_transit","received"} and doc["target_id"]==user["warehouse_id"]) or (
-            doc["kind"]=="sale" and doc["source_id"]==user["warehouse_id"])
+        allowed = (
+            (doc["kind"]=="transfer" and doc["status"] in {"in_transit","received"} and doc["target_id"]==user["warehouse_id"])
+            or (doc["kind"]=="sale" and doc["source_id"]==user["warehouse_id"])
+            or (doc["kind"]=="receipt" and user.get("warehouse_isolated") and doc["target_id"]==user["warehouse_id"])
+        )
         if not allowed:
             raise RuleViolation("Документ не найден", 404)
     elif user["role"] == "master" and doc["kind"] not in {"report","opening"}:
@@ -198,10 +203,11 @@ def stocks(db,user,warehouse_id):
           LEFT JOIN (SELECT item_id,SUM(CASE WHEN quantity>0 THEN quantity ELSE 0 END) incoming,
                     SUM(CASE WHEN quantity<0 THEN -quantity ELSE 0 END) outgoing
                       FROM movements WHERE warehouse_id=? AND happened_at>=? GROUP BY item_id) a ON a.item_id=i.id
-          WHERE (i.kind=? AND (b.item_id IS NOT NULL OR a.item_id IS NOT NULL))
-             OR COALESCE(b.quantity,0) > 0 OR a.item_id IS NOT NULL
+          WHERE (i.isolated_warehouse_id IS NULL OR i.isolated_warehouse_id=?)
+            AND ((i.kind=? AND (b.item_id IS NOT NULL OR a.item_id IS NOT NULL))
+             OR COALESCE(b.quantity,0) > 0 OR a.item_id IS NOT NULL)
           ORDER BY i.id
-        """, (warehouse_id,warehouse_id,day,"raw" if w["kind"]=="raw" else "product"))
+        """, (warehouse_id,warehouse_id,day,warehouse_id,"raw" if w["kind"]=="raw" else "product"))
     if user["role"]=="regional":
         for r in rows:
             r.pop("value",None)
@@ -296,8 +302,10 @@ def overview(db,user,day):
 
 def catalog_specs(db):
     return records(db, """
-        SELECT id,product_id,version,COALESCE(NULLIF(name,''), 'Спецификация ' || version) name,effective
-        FROM specs ORDER BY product_id, version DESC
+        SELECT s.id,s.product_id,s.version,COALESCE(NULLIF(s.name,''), 'Спецификация ' || s.version) name,s.effective
+        FROM specs s JOIN items i ON i.id=s.product_id
+        WHERE i.isolated_warehouse_id IS NULL
+        ORDER BY s.product_id, s.version DESC
     """)
 
 

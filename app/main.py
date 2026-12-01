@@ -158,12 +158,38 @@ def health(db: DB):
     return {"status":"ok","date":today()}
 
 
+_LOGIN_WINDOW = 300
+_LOGIN_MAX_ATTEMPTS = 20
+_login_failures: dict[tuple[str, str], list[float]] = {}
+
+
+def _client_ip(request: Request) -> str:
+    forwarded = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+    if forwarded:
+        return forwarded
+    return request.client.host if request.client else "unknown"
+
+
 @app.post("/api/login")
 def login(data: model.Login, request: Request, response: Response, db: DB):
+    email=data.email.strip().lower()
+    key=(_client_ip(request), email)
+    now_mono=time.monotonic()
+    cutoff=now_mono - _LOGIN_WINDOW
+    attempts=[ts for ts in _login_failures.get(key, ()) if ts > cutoff]
+    if attempts:
+        _login_failures[key]=attempts
+    else:
+        _login_failures.pop(key, None)
+    if len(attempts) >= _LOGIN_MAX_ATTEMPTS:
+        raise HTTPException(429,"Слишком много попыток входа. Попробуйте через несколько минут")
     u=record(db,"""SELECT u.*,p.active,p.stage staff_stage,g.warehouse_id FROM users u LEFT JOIN staff p ON u.staff_id=p.id
-                   LEFT JOIN grants g ON g.user_id=u.id WHERE email=?""",(data.email.strip().lower(),))
+                   LEFT JOIN grants g ON g.user_id=u.id WHERE email=?""",(email,))
     if not u or not password_matches(data.password,u["password"]) or u["active"]==0:
+        attempts.append(now_mono)
+        _login_failures[key]=attempts
         raise HTTPException(401,"Неверная почта или пароль")
+    _login_failures.pop(key, None)
     if u["role"]=="regional" and (not u["warehouse_id"] or (u["staff_id"] and u["staff_stage"]!="warehouse")):
         raise HTTPException(403,"Доступ к складу не назначен")
     token=secrets.token_urlsafe(32)
@@ -202,7 +228,21 @@ def change_password(payload: model.Password, request: Request, response: Respons
 def workspace(db: DB, user: User):
     info={"user":user,"today":today(),"warehouses":read.warehouse_summary(db,user)}
     if user["role"]=="regional":
-        info["items"]=records(db,"SELECT id,name,size,sku,unit,price FROM items WHERE kind='product' ORDER BY id")
+        if user["warehouse_isolated"]:
+            info["items"]=records(
+                db,
+                """SELECT id,kind,name,size,sku,unit,price,category,isolated_warehouse_id
+                   FROM items WHERE kind='product' AND (isolated_warehouse_id IS NULL OR isolated_warehouse_id=?)
+                   ORDER BY id""",
+                (user["warehouse_id"],),
+            )
+        else:
+            info["items"]=records(
+                db,
+                """SELECT id,kind,name,size,sku,unit,price,category,isolated_warehouse_id
+                   FROM items WHERE kind='product' AND isolated_warehouse_id IS NULL
+                   ORDER BY id""",
+            )
         return info
     if user["role"] != "master":
         info["in_transit"]=record(db,"""
@@ -212,7 +252,7 @@ def workspace(db: DB, user: User):
           WHERE d.kind='transfer' AND d.status='in_transit' AND tw.isolated=0
         """)
     info.update({"items":records(db,"""SELECT i.*,(SELECT MAX(version) FROM specs s WHERE s.product_id=i.id) version
-             FROM items i ORDER BY i.id"""),"specs":read.catalog_specs(db),
+             FROM items i WHERE i.isolated_warehouse_id IS NULL ORDER BY i.id"""),"specs":read.catalog_specs(db),
                  "staff":records(db,f"SELECT * FROM staff WHERE {_ISOLATED_STAFF_FILTER} ORDER BY name"),
                  "settings":dict(db.execute("SELECT key,value FROM settings WHERE key!='seeded'").fetchall())})
     return info
@@ -477,6 +517,47 @@ def add_material(data:model.RawMaterial,db:DB,user:User):
     return ops.required(db,"items",item_id)
 
 
+@app.post("/api/regional/products")
+def add_regional_product(data:model.RegionalProduct,db:DB,user:User):
+    allow(user,"regional")
+    if not user["warehouse_isolated"]:
+        raise HTTPException(403,"Недостаточно прав для этого действия")
+    if data.price<=0:
+        raise HTTPException(422,"Укажите розничную цену больше нуля")
+    category=data.category.strip() or "Постельное бельё"
+    with transaction(db):
+        sku=data.sku.strip()
+        if not sku:
+            seq=db.execute(
+                "SELECT COUNT(*)+1 FROM items WHERE isolated_warehouse_id=?",
+                (user["warehouse_id"],),
+            ).fetchone()[0]
+            while True:
+                candidate=f"MSK-{seq:03}"
+                if not record(db,"SELECT 1 FROM items WHERE sku=?",(candidate,)):
+                    sku=candidate
+                    break
+                seq+=1
+        elif record(db,"SELECT 1 FROM items WHERE sku=?",(sku,)):
+            raise HTTPException(409,"Изделие с таким артикулом уже существует")
+        item_id=db.execute(
+            """INSERT INTO items(kind,sku,name,size,unit,category,price,isolated_warehouse_id)
+               VALUES('product',?,?,?,'компл.',?,?,?)""",
+            (sku,data.name.strip(),data.size.strip(),category,to_units(data.price,100),user["warehouse_id"]),
+        ).lastrowid
+    return ops.required(db,"items",item_id)
+
+
+@app.post("/api/regional/intake")
+def regional_intake(data:model.RegionalIntake,db:DB,user:User):
+    allow(user,"regional")
+    if not user["warehouse_isolated"]:
+        raise HTTPException(403,"Недостаточно прав для этого действия")
+    with transaction(db):
+        doc=ops.save_regional_intake(db,data,user["id"],user["warehouse_id"])
+    return read.detail(db,user,doc)
+
+
 @app.post("/api/sales")
 def add_sale(data:model.Sale,db:DB,user:User):
     allow(user,"regional","admin","accountant")
@@ -508,7 +589,7 @@ def list_catalog(db:DB,user:User):
     for s in specs:
         by_product.setdefault(s["product_id"],[]).append(s)
     items=records(db,"""SELECT i.*,(SELECT MAX(version) FROM specs s WHERE s.product_id=i.id) version
-        FROM items i WHERE i.kind='product' ORDER BY i.id""")
+        FROM items i WHERE i.kind='product' AND i.isolated_warehouse_id IS NULL ORDER BY i.id""")
     for item in items:
         item["specs"]=by_product.get(item["id"],[])
     return {"items":items,"specs":specs}
@@ -518,7 +599,7 @@ def list_catalog(db:DB,user:User):
 def product(item_id:int,db:DB,user:User):
     allow(user,"admin","accountant","master")
     item=ops.required(db,"items",item_id)
-    if item["kind"]!="product":
+    if item["kind"]!="product" or item["isolated_warehouse_id"] is not None:
         raise HTTPException(404,"Изделие не найдено")
     versions=records(db,"SELECT id,product_id,version,effective,COALESCE(NULLIF(name,''), 'Спецификация ' || version) name FROM specs WHERE product_id=? ORDER BY version DESC",(item_id,))
     for v in versions:

@@ -295,7 +295,7 @@ def test_role_boundaries_matrix(client):
     assert "cost" not in moscow_summary and all("cost" not in c for c in moscow_summary["cities"])
     assert client.get("/api/overview").status_code == 403
     assert client.get("/api/documents/report").status_code == 403
-    assert client.get("/api/documents/receipt").status_code == 403
+    assert client.get("/api/documents/receipt").json()["total"] == 0
     assert client.get("/api/documents/transfer?status=draft").json()["total"] == 0
     assert client.get(f"/api/document/{draft_transfer_id}").status_code == 404
     assert client.get("/api/warehouses/1").status_code == 404
@@ -461,6 +461,29 @@ def test_session_cookie_secure_flag_matches_transport(client, monkeypatch):
     env_login = client.post("/api/login", json={"email": "admin@factory.local", "password": "Ivanovo!2026"})
     assert env_login.status_code == 200
     assert "secure" in env_login.headers["set-cookie"].lower()
+
+    # Login brute-force rate limit: 20 failed attempts per (ip, email) -> 429
+    client.cookies.clear()
+    headers = {"X-Forwarded-For": "203.0.113.77"}
+    for _ in range(20):
+        bad = client.post(
+            "/api/login",
+            json={"email": "admin@factory.local", "password": "WrongPassword!"},
+            headers=headers,
+        )
+        assert bad.status_code == 401
+    blocked = client.post(
+        "/api/login",
+        json={"email": "admin@factory.local", "password": "Ivanovo!2026"},
+        headers=headers,
+    )
+    assert blocked.status_code == 429
+    # Different IP is unaffected and successful login works
+    assert client.post(
+        "/api/login",
+        json={"email": "admin@factory.local", "password": "Ivanovo!2026"},
+        headers={"X-Forwarded-For": "203.0.113.78"},
+    ).status_code == 200
 
 
 def test_flexible_spec_norms_zero_and_multiple_materials(client):
@@ -971,3 +994,310 @@ def test_idempotent_migration_on_existing_db_copy(tmp_path):
             assert {"travel_eligible", "travel_amount"}.issubset(staff_cols)
             tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             assert {"hourly_works", "payroll_adjustments"}.issubset(tables)
+
+
+def test_moscow_isolated_product_intake_and_sale(client):
+    # Only isolated regional warehouse (Moscow) can create regional products or post self-intake
+    for prefix in ("admin", "oksana", "master", "petersburg"):
+        login(client, prefix)
+        assert client.post("/api/regional/products", json={"name": "Запрещённый", "price": "1000"}).status_code == 403
+        assert client.post("/api/regional/intake", json={
+            "date": today(), "lines": [{"item_id": 100, "quantity": 1, "price": "1000"}],
+        }).status_code == 403
+    login(client, "petersburg")
+    assert client.get("/api/documents/receipt").status_code == 403
+
+    # Moscow creates isolated products (auto SKU + explicit SKU) and posts intake
+    ws = login(client, "moscow")
+    assert all(i["isolated_warehouse_id"] is None for i in ws["items"])
+
+    bad_price = client.post("/api/regional/products", json={"name": "Нулевая цена", "price": "0"})
+    assert bad_price.status_code == 422
+
+    p1_res = client.post("/api/regional/products", json={
+        "name": "МСК Сатин Премиум", "size": "Евро", "category": "Постельное бельё", "price": "2500.00",
+    })
+    assert p1_res.status_code == 200, p1_res.text
+    p1 = p1_res.json()
+    assert p1["kind"] == "product"
+    assert p1["unit"] == "компл."
+    assert p1["sku"].startswith("MSK-")
+    assert p1["isolated_warehouse_id"] == 6
+    assert p1["price"] == 250000
+
+    p2_res = client.post("/api/regional/products", json={
+        "sku": "MSK-CUSTOM-01", "name": "МСК Поплин", "size": "Двуспальный", "price": "1900.00",
+    })
+    assert p2_res.status_code == 200, p2_res.text
+    p2 = p2_res.json()
+    assert p2["sku"] == "MSK-CUSTOM-01"
+    assert p2["isolated_warehouse_id"] == 6
+
+    # Duplicate SKU is rejected
+    dup_sku = client.post("/api/regional/products", json={"sku": "MSK-CUSTOM-01", "name": "Дубль", "price": "1000"})
+    assert dup_sku.status_code == 409
+
+    # Workspace for Moscow now includes both isolated products
+    ws_after = client.get("/api/workspace").json()
+    moscow_item_ids = {i["id"] for i in ws_after["items"]}
+    assert {p1["id"], p2["id"]}.issubset(moscow_item_ids)
+
+    # First intake with default supplier/reference and mixed priced/zero-price lines
+    intake1 = client.post("/api/regional/intake", json={
+        "date": today(),
+        "memo": "Первичное поступление Москва",
+        "lines": [
+            {"item_id": p1["id"], "quantity": 10, "price": "1500.00"},
+            {"item_id": p2["id"], "quantity": 4, "price": "0"},
+        ],
+    })
+    assert intake1.status_code == 200, intake1.text
+    doc1 = intake1.json()
+    assert doc1["kind"] == "receipt"
+    assert doc1["status"] == "posted"
+    assert doc1["target_id"] == 6
+    assert doc1["supplier"] == "Поступление"
+    assert "book_value" not in doc1
+    assert all("book_value" not in l for l in doc1["lines"])
+    assert all("value" not in m for m in doc1["movements"])
+
+    # Second intake with same default supplier/reference also succeeds (no false duplicate invoice error)
+    intake2 = client.post("/api/regional/intake", json={
+        "date": today(),
+        "lines": [{"item_id": p2["id"], "quantity": 2, "price": "1100.00"}],
+    })
+    assert intake2.status_code == 200, intake2.text
+
+    # Moscow stock, movements, and receipt register reflect the intake
+    assert amount(client, 6, p1["id"]) == 10000
+    assert amount(client, 6, p2["id"]) == 6000
+    moves = client.get("/api/warehouses/6/movements", params={"search": doc1["code"], "limit": 10}).json()["rows"]
+    assert len(moves) == 2
+    assert all(m["doc_id"] == doc1["id"] and m["operation"] == "receipt" and "value" not in m for m in moves)
+    receipts = client.get("/api/documents/receipt").json()
+    assert any(r["id"] == doc1["id"] and "book_value" not in r for r in receipts["rows"])
+    assert client.get(f"/api/document/{doc1['id']}").status_code == 200
+
+    # Moscow can sell its own isolated product
+    sale_res = client.post("/api/sales", json={
+        "payment": "card",
+        "request_key": str(uuid4()),
+        "lines": [{"item_id": p1["id"], "quantity": 3}],
+    })
+    assert sale_res.status_code == 200, sale_res.text
+    assert sale_res.json()["total"] == 750000
+    assert amount(client, 6, p1["id"]) == 7000
+
+    # Strict invisibility of Moscow products & intake receipts to all other roles
+    for prefix in ("admin", "oksana", "master", "petersburg"):
+        ws_other = login(client, prefix)
+        assert all(i["id"] not in (p1["id"], p2["id"]) for i in ws_other["items"])
+        assert client.get(f"/api/document/{doc1['id']}").status_code == 404
+
+    for prefix in ("admin", "oksana", "master"):
+        login(client, prefix)
+        cat = client.get("/api/catalog").json()
+        assert all(i["id"] not in (p1["id"], p2["id"]) for i in cat["items"])
+        assert client.get(f"/api/catalog/{p1['id']}").status_code == 404
+        assert client.post("/api/reports", json={
+            "date": today(), "stage": "cut", "lines": [{"item_id": p1["id"], "quantity": 1}],
+        }).status_code == 404
+
+    for prefix in ("admin", "oksana"):
+        login(client, prefix)
+        assert all(r["id"] != doc1["id"] for r in client.get("/api/documents/receipt").json()["rows"])
+        assert client.get("/api/documents/receipt", params={"warehouse": 6}).json()["total"] == 0
+        assert client.get("/api/documents/receipt", params={"search": "МСК"}).json()["total"] == 0
+        assert client.post(f"/api/catalog/{p1['id']}/versions", json={
+            "cut": "10", "sew": "20", "pack": "5", "norms": [],
+        }).status_code == 404
+        assert client.post("/api/transfers", json={
+            "date": today(), "target_id": 7, "lines": [{"item_id": p1["id"], "quantity": 1, "price": "2500"}],
+        }).status_code == 404
+        assert client.post("/api/sales", json={
+            "warehouse_id": 5, "payment": "card", "request_key": str(uuid4()),
+            "lines": [{"item_id": p1["id"], "quantity": 1}],
+        }).status_code == 404
+        assert client.post("/api/reports/preview", json={
+            "date": today(), "stage": "cut",
+            "hourly_works": [{"staff_id": 4, "minutes": 30, "work_type": "loader"}],
+        }).status_code == 404
+        assert client.put(f"/api/receipts/{doc1['id']}?post=true", json={
+            "date": today(), "supplier": "Тест", "reference": "МСК-UPD",
+            "lines": [{"item_id": 1, "quantity": 1, "price": "100"}],
+        }).status_code == 404
+
+    login(client, "petersburg")
+    assert client.post("/api/sales", json={
+        "payment": "card", "request_key": str(uuid4()), "lines": [{"item_id": p1["id"], "quantity": 1}],
+    }).status_code == 404
+
+
+def test_clean_db_zero_state_and_clean_start_workflows(tmp_path, monkeypatch):
+    import sqlite3
+    import subprocess
+    import sys
+    from contextlib import closing
+    from app.db import ROOT
+    from ops.clean_db import clean_db
+
+    db_path = tmp_path / "clean_prod.sqlite3"
+    monkeypatch.setenv("FACTORY_DB", str(db_path))
+
+    # 1. Seed initial DB via app startup, then clean it twice (idempotency check)
+    with TestClient(app):
+        pass
+    counts1 = clean_db(db_path)
+    counts2 = clean_db(db_path)
+    assert counts1 == counts2
+
+    # CLI execution also succeeds
+    cli = subprocess.run(
+        [sys.executable, str(ROOT / "ops" / "clean_db.py"), str(db_path)],
+        capture_output=True, text=True, check=True,
+    )
+    assert "Cleaned database:" in cli.stdout
+
+    for empty_table in (
+        "sessions", "events", "assignments", "material_snapshots", "hourly_works",
+        "lines", "movements", "balances", "documents", "payroll_adjustments",
+        "overhead", "norms", "rates", "specs", "items",
+    ):
+        assert counts2[empty_table] == 0, f"{empty_table} should be empty"
+
+    assert counts2["warehouses"] == 9
+    assert counts2["users"] == 7
+    assert counts2["grants"] == 4
+    assert counts2["staff"] == 7
+
+    with closing(sqlite3.connect(db_path)) as db:
+        db.row_factory = sqlite3.Row
+        assert db.execute("SELECT isolated FROM warehouses WHERE id=6").fetchone()[0] == 1
+        assert db.execute("SELECT COUNT(*) FROM staff WHERE travel_eligible!=0 OR travel_amount!=0").fetchone()[0] == 0
+        settings = dict(db.execute("SELECT key, value FROM settings").fetchall())
+        assert settings == {
+            "seeded": "1",
+            "open_month": today()[:7],
+            "company": "Швейная фабрика",
+            "language": "Русский",
+            "loader_rate": "6000",
+        }
+
+    # 2. Boot app on cleaned DB -> must NOT re-seed demo data; verify zero-state across ALL 7 accounts
+    with TestClient(app) as clean_client:
+        cur_month = today()[:7]
+        for prefix in ("admin", "oksana", "master"):
+            ws = login(clean_client, prefix)
+            assert ws["items"] == []
+            assert ws["specs"] == []
+            assert len(ws["staff"]) == 6
+            ov = clean_client.get("/api/overview").json()
+            assert ov["wages"] == 0
+            assert ov["day_reports"] == []
+            assert ov["pending"]["total"] == 0
+            assert clean_client.get("/api/documents/report").json()["total"] == 0
+            assert clean_client.get("/api/catalog").json()["items"] == []
+            assert clean_client.get("/api/warehouses/1").json()["rows"] == []
+
+        for prefix in ("admin", "oksana"):
+            login(clean_client, prefix)
+            assert clean_client.get("/api/payroll").json() == []
+            m = clean_client.get(f"/api/month?month={cur_month}").json()
+            assert (m["opening"], m["closing"], m["material"], m["wages"], m["overhead"], m["total"], m["completed"]) == (0, 0, 0, 0, 0, 0, 0)
+            ss = clean_client.get("/api/sales-summary").json()
+            assert (ss["documents"], ss["total"], ss["quantity"]) == (0, 0, 0)
+            for kind in ("receipt", "transfer", "sale"):
+                assert clean_client.get(f"/api/documents/{kind}").json()["total"] == 0
+            for xlsx_url in (
+                "/api/payroll?xlsx=true",
+                f"/api/month?month={cur_month}&xlsx=true",
+                "/api/documents/sale?xlsx=true",
+                "/api/warehouses/1?xlsx=true",
+            ):
+                resp = clean_client.get(xlsx_url)
+                assert resp.status_code == 200
+                load_workbook(io.BytesIO(resp.content), data_only=True)
+
+        for prefix, wid in (("moscow", 6), ("petersburg", 7), ("yaroslavl", 8), ("nizhny", 9)):
+            ws = login(clean_client, prefix)
+            assert ws["items"] == []
+            assert [w["id"] for w in ws["warehouses"]] == [wid]
+            assert clean_client.get(f"/api/warehouses/{wid}").json()["rows"] == []
+            assert clean_client.get("/api/documents/sale").json()["total"] == 0
+            assert clean_client.get("/api/documents/transfer").json()["total"] == 0
+            assert clean_client.get("/api/sales-summary").json()["documents"] == 0
+
+        # 3. Full clean-start production workflow from empty DB
+        login(clean_client, "oksana")
+        raw = clean_client.post("/api/materials", json={"name": "Сатин чистый", "unit": "м", "category": "Ткани"}).json()
+        rcp = clean_client.post("/api/receipts", json={
+            "date": today(), "supplier": "Текстиль", "reference": "УПД-1",
+            "lines": [{"item_id": raw["id"], "quantity": "100", "price": "200.00"}],
+        })
+        assert rcp.status_code == 200, rcp.text
+
+        prod = clean_client.post("/api/catalog", json={
+            "sku": "CLEAN-01", "name": "Комплект Чистый старт", "size": "Евро", "category": "Постельное бельё",
+            "price": "3200.00", "cut": "25.00", "sew": "80.00", "pack": "15.00",
+            "norms": [{"item_id": raw["id"], "stage": "cut", "quantity": "7.000"}],
+        })
+        assert prod.status_code == 200, prod.text
+        pid = prod.json()["id"]
+
+        cutter = clean_client.post("/api/staff", json={
+            "name": "Закройщик Первый", "stage": "cut", "position": "Закройщик", "hired_on": today(),
+        }).json()["id"]
+        sewer = clean_client.post("/api/staff", json={
+            "name": "Швея Первая", "stage": "sew", "position": "Швея", "hired_on": today(),
+        }).json()["id"]
+        packer = clean_client.post("/api/staff", json={
+            "name": "Упаковщик Первый", "stage": "pack", "position": "Упаковщик", "hired_on": today(),
+        }).json()["id"]
+
+        for stage, sid in (("cut", cutter), ("sew", sewer), ("pack", packer)):
+            rep = clean_client.post("/api/reports?post=true", json={
+                "date": today(), "stage": stage,
+                "lines": [{
+                    "item_id": pid, "quantity": 5, "prepared": 5 if stage == "pack" else 0,
+                    "assignments": [{"staff_id": sid, "quantity": 5}],
+                }],
+            })
+            assert rep.status_code == 200, rep.text
+
+        tr = clean_client.post("/api/transfers", json={
+            "date": today(), "target_id": 7, "lines": [{"item_id": pid, "quantity": 3, "price": "1800.00"}],
+        })
+        assert tr.status_code == 200, tr.text
+        tid = tr.json()["id"]
+        assert clean_client.post(f"/api/transfers/{tid}/send").status_code == 200
+
+        login(clean_client, "petersburg")
+        assert clean_client.post(f"/api/transfers/{tid}/receive").status_code == 200
+        spb_sale = clean_client.post("/api/sales", json={
+            "payment": "cash", "request_key": str(uuid4()), "lines": [{"item_id": pid, "quantity": 2}],
+        })
+        assert spb_sale.status_code == 200, spb_sale.text
+        assert amount(clean_client, 7, pid) == 1000
+
+        # 4. Moscow independent clean-start workflow from empty DB
+        login(clean_client, "moscow")
+        msk_prod = clean_client.post("/api/regional/products", json={
+            "name": "Москва Старт", "size": "Евро", "price": "2800.00",
+        })
+        assert msk_prod.status_code == 200, msk_prod.text
+        mpid = msk_prod.json()["id"]
+        msk_intake = clean_client.post("/api/regional/intake", json={
+            "date": today(), "lines": [{"item_id": mpid, "quantity": 5, "price": "1400.00"}],
+        })
+        assert msk_intake.status_code == 200, msk_intake.text
+        msk_sale = clean_client.post("/api/sales", json={
+            "payment": "card", "request_key": str(uuid4()), "lines": [{"item_id": mpid, "quantity": 2}],
+        })
+        assert msk_sale.status_code == 200, msk_sale.text
+        assert amount(clean_client, 6, mpid) == 3000
+
+        # Ivanovo still cannot see Moscow product, intake, or sale
+        login(clean_client, "admin")
+        assert all(i["id"] != mpid for i in clean_client.get("/api/catalog").json()["items"])
+        assert clean_client.get(f"/api/document/{msk_intake.json()['id']}").status_code == 404
+        assert clean_client.get(f"/api/document/{msk_sale.json()['id']}").status_code == 404

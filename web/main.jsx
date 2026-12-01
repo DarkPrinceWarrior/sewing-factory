@@ -25,7 +25,7 @@ import {
   useWorkspace
 } from './ui'
 import { Overview, ReportDetail, ReportList, ReportMovements } from './production'
-import { CentralStock, RawMaterial, RegionalRegister, TransactionRoute, WarehouseDetail } from './warehouse'
+import { CentralStock, RawMaterial, RegionalIntake, RegionalRegister, TransactionRoute, WarehouseDetail } from './warehouse'
 import { Catalog, Month, Payroll, People, ProductDetail, Settings, StaffDetail } from './directory'
 import { PasswordInput } from './pickers'
 
@@ -289,6 +289,12 @@ function Route({ path, user }) {
 
   if (user.role === 'regional') {
     if (path === '/regional') return <WarehouseDetail id={user.warehouse_id} regional />
+    if (path === '/regional/intake') {
+      return user.warehouse_isolated ? <RegionalIntake /> : <AccessDenied />
+    }
+    if (/^\/regional\/receipts\/[1-9]\d*$/.test(path)) {
+      return user.warehouse_isolated ? <TransactionRoute mode="receipt" id={id} /> : <AccessDenied />
+    }
     if (path === '/receiving') return <RegionalRegister kind="transfer" />
     if (path === '/sales') return <RegionalRegister kind="sale" />
     if (/^\/receiving\/[1-9]\d*$/.test(path)) return <TransactionRoute mode="transfer" id={id} />
@@ -470,6 +476,17 @@ function breadcrumbs(path, items, workspace, headingTitle) {
     const person = staff.find(p => p.id === Number(segments[1]))
     crumbs.push([path, headingTitle || person?.name || 'Карточка сотрудника'])
     return crumbs
+  }
+
+  if (segments[0] === 'regional') {
+    if (segments[1] === 'intake') {
+      crumbs.push([path, headingTitle || 'Приход на склад'])
+      return crumbs
+    }
+    if (segments[1] === 'receipts') {
+      crumbs.push([path, headingTitle || 'Документ прихода'])
+      return crumbs
+    }
   }
 
   if (segments[0] === 'receiving') {

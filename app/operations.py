@@ -96,10 +96,12 @@ def get_document(db, doc_id, kind=None):
     return doc
 
 
-def set_lines(db, doc_id, lines, item_kind, price_source=False):
+def set_lines(db, doc_id, lines, item_kind, price_source=False, warehouse_id=None, allow_zero_price=False):
     seen = set()
     for line in lines:
         item = required(db, "items", line.item_id)
+        if item["isolated_warehouse_id"] is not None and item["isolated_warehouse_id"] != warehouse_id:
+            raise RuleViolation("Позиция не найдена", 404)
         if item["kind"] != item_kind or item["id"] in seen:
             raise RuleViolation("Выберите подходящие позиции без повторов", 422)
         seen.add(item["id"])
@@ -107,7 +109,7 @@ def set_lines(db, doc_id, lines, item_kind, price_source=False):
         if item["unit"] not in ("м", "кг") and qty % 1000:
             raise RuleViolation(f"Для позиции «{item['name']}» укажите целое количество", 422)
         price = (to_units(line.price, 100) if line.price > 0 else item["price"]) if price_source else to_units(line.price, 100)
-        if price <= 0:
+        if price < 0 or (price == 0 and not allow_zero_price):
             raise RuleViolation("Укажите стоимость за единицу товара", 422)
         db.execute("INSERT INTO lines(doc_id,item_id,quantity,price) VALUES(?,?,?,?)", (doc_id, item["id"], qty, price))
 
@@ -130,10 +132,26 @@ def loader_rate(db):
     return int(row["value"]) if row else 6000
 
 
+def _check_staff_not_isolated(db, staff_id):
+    if record(db, """
+        SELECT 1 FROM users u JOIN grants g ON g.user_id=u.id JOIN warehouses w ON w.id=g.warehouse_id
+        WHERE u.staff_id=? AND w.isolated=1
+    """, (staff_id,)):
+        raise RuleViolation("Сотрудник не найден", 404)
+
+
+def _guard_doc_not_isolated(db, doc):
+    for wh_id in (doc["source_id"], doc["target_id"]):
+        if wh_id and required(db, "warehouses", wh_id)["isolated"]:
+            raise RuleViolation("Документ не найден", 404)
+
+
 def populate_report(db, doc_id, payload):
     seen = set()
     for row in payload.lines:
         item = required(db, "items", row.item_id)
+        if item["isolated_warehouse_id"] is not None:
+            raise RuleViolation("Позиция не найдена", 404)
         if item["kind"] != "product" or item["id"] in seen:
             raise RuleViolation("Выберите готовые изделия без повторов", 422)
         if payload.stage != "pack" and row.prepared:
@@ -153,6 +171,7 @@ def populate_report(db, doc_id, payload):
         workers = set()
         for a in row.assignments:
             person = required(db, "staff", a.staff_id)
+            _check_staff_not_isolated(db, a.staff_id)
             if not person["active"] or person["stage"] != payload.stage or a.staff_id in workers:
                 raise RuleViolation("Укажите действующих исполнителей выбранного этапа без повторов", 422)
             if person["hired_on"] > str(payload.date):
@@ -170,6 +189,7 @@ def populate_report(db, doc_id, payload):
     rate_per_hour = loader_rate(db)
     for hw in payload.hourly_works:
         person = required(db, "staff", hw.staff_id)
+        _check_staff_not_isolated(db, hw.staff_id)
         key = (hw.staff_id, hw.work_type)
         if not person["active"] or key in hourly_seen:
             raise RuleViolation("Укажите действующих сотрудников для почасовой работы без повторов", 422)
@@ -198,6 +218,7 @@ def save_report(db, payload, actor, doc_id=None, at=None, historical=False, role
         doc_id = new_document(db, "report", day, actor, at, stage=payload.stage, shift=payload.shift, source_id=source_wh, memo=payload.memo)
     else:
         doc = get_document(db, doc_id, "report")
+        _guard_doc_not_isolated(db, doc)
         if doc["status"] != "draft":
             raise RuleViolation("Проведённый отчёт редактируется через исправление")
         db.execute("DELETE FROM assignments WHERE line_id IN (SELECT id FROM lines WHERE doc_id=?)", (doc_id,))
@@ -255,6 +276,7 @@ def post_report(db, doc_id, actor, at=None, historical=False):
 
 def correct_report(db, doc_id, actor, reason):
     doc = get_document(db, doc_id, "report")
+    _guard_doc_not_isolated(db, doc)
     if doc["status"] != "posted":
         raise RuleViolation("Исправление доступно для проведённого отчёта")
     check_period(db, doc["date"])
@@ -297,6 +319,7 @@ def save_receipt(db, payload, actor, at=None, historical=False, post=True, doc_i
                               memo=payload.memo, supplier=payload.supplier, reference=payload.reference)
     else:
         doc = get_document(db, doc_id, "receipt")
+        _guard_doc_not_isolated(db, doc)
         if doc["status"] != "draft":
             raise RuleViolation("Редактировать можно только черновик поступления")
         db.execute("DELETE FROM lines WHERE doc_id=?", (doc_id,))
@@ -375,7 +398,7 @@ def save_sale(db, payload, actor, warehouse, at=None):
     if place["kind"] not in ("regional", "finished"):
         raise RuleViolation("Продажа доступна только со склада готовой продукции или регионального склада", 422)
     doc_id = new_document(db, "sale", at[:10], actor, at, source_id=warehouse, payment=payload.payment, reference=payload.request_key, memo=payload.memo)
-    set_lines(db, doc_id, payload.lines, "product", price_source=True)
+    set_lines(db, doc_id, payload.lines, "product", price_source=True, warehouse_id=warehouse)
     for line in doc_lines(db, doc_id):
         cost = withdraw(db, doc_id, warehouse, line["item_id"], line["quantity"], at, "sale")
         db.execute("UPDATE lines SET book_value=? WHERE id=?", (cost, line["id"]))
@@ -383,8 +406,32 @@ def save_sale(db, payload, actor, warehouse, at=None):
     return doc_id
 
 
+def save_regional_intake(db, payload, actor, warehouse_id, at=None):
+    at = at or now()
+    place = required(db, "warehouses", warehouse_id)
+    if not place["isolated"]:
+        raise RuleViolation("Операция доступна только для изолированного склада", 403)
+    check_period(db, payload.date)
+    supplier = (payload.supplier or "").strip() or "Поступление"
+    reference = (payload.reference or "").strip()
+    doc_id = new_document(
+        db, "receipt", str(payload.date), actor, at,
+        target_id=warehouse_id, memo=payload.memo, supplier=supplier, reference=reference,
+    )
+    set_lines(db, doc_id, payload.lines, "product", allow_zero_price=True, warehouse_id=warehouse_id)
+    for line in doc_lines(db, doc_id):
+        movement(
+            db, doc_id, warehouse_id, line["item_id"], line["quantity"],
+            line_cost(line["quantity"], line["price"]), at, "receipt",
+        )
+    set_status(db, doc_id, "posted", actor, at)
+    return doc_id
+
+
 def save_recipe(db, item_id, payload, effective=None):
     item = required(db, "items", item_id)
+    if item["isolated_warehouse_id"] is not None:
+        raise RuleViolation("Изделие не найдено", 404)
     if item["kind"] != "product":
         raise RuleViolation("Спецификация создаётся только для изделия", 422)
     effective = effective or today()
@@ -397,6 +444,8 @@ def save_recipe(db, item_id, payload, effective=None):
     seen = set()
     for norm in payload.norms:
         material = required(db, "items", norm.item_id)
+        if material["isolated_warehouse_id"] is not None:
+            raise RuleViolation("Позиция не найдена", 404)
         key = (norm.item_id, norm.stage)
         q = to_units(norm.quantity)
         if material["kind"] != "raw" or key in seen or (material["unit"] not in ("м", "кг") and q % 1000):

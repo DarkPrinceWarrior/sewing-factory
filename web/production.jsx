@@ -1342,6 +1342,7 @@ function ReportEditor({ document }) {
   const title = document ? 'Отчёт ' + document.code : 'Новый отчёт за смену'
   const documentMovement = document && document.status !== 'draft'
   const canCorrect = Boolean(document?.status === 'posted' && write && (!minDate || document.date >= minDate))
+  const catalogProducts = ws.items.filter(i => i.kind === 'product')
   const eligibleWorkers = ws.staff.filter(w => w.active && w.stage === report.stage && w.hired_on <= report.date)
   const eligibleHourlyWorkers = ws.staff.filter(w => w.active && w.hired_on <= report.date)
   const docHasQty = (document?.quantity || 0) > 0
@@ -1618,9 +1619,18 @@ function ReportEditor({ document }) {
               ) : null
             }
           />
+          {editable && catalogProducts.length === 0 && (
+            <p className="inline-note info">
+              В каталоге пока нет изделий. Добавьте изделие в разделе «Изделия и нормы».
+            </p>
+          )}
           {editable && (
             <div className="action-pair">
-              <Button kind="secondary" onClick={() => setEdit({ kind: 'line', index: -1 })}>
+              <Button
+                kind="secondary"
+                disabled={!catalogProducts.length}
+                onClick={() => setEdit({ kind: 'line', index: -1 })}
+              >
                 Добавить изделие
               </Button>
               <Button
@@ -1669,6 +1679,11 @@ function ReportEditor({ document }) {
           <ErrorBox error={previewAction.error} />
           {(editable || products.length > 0) && (
             <>
+              {editable && eligibleWorkers.length === 0 && (
+                <p className="inline-note info">
+                  Нет действующих сотрудников на этапе «{stages[report.stage]}». Добавьте исполнителей в разделе «Сотрудники».
+                </p>
+              )}
               {editable && products.length > 0 && (
                 <div className="assignment-dist-list" aria-label="Распределение выработки по изделиям">
                   {products.map((l, idx) => {
