@@ -811,14 +811,14 @@ def test_hourly_loader_work_and_loader_rate_settings(client):
     assert client.put("/api/settings", json={"loader_rate": "80.00"}).status_code == 403
 
     ws = login(client, "oksana")
-    assert ws["settings"]["loader_rate"] == "6000"
+    assert ws["settings"]["loader_rate"] == "28000"
     cutter = next(p for p in ws["staff"] if p["stage"] == "cut" and p["active"])
     packer = next(p for p in ws["staff"] if p["stage"] == "pack" and p["active"])
 
     # Empty report with neither lines nor hourly_works rejected with 422
     assert client.post("/api/reports", json={"date": today(), "stage": "pack", "lines": [], "hourly_works": []}).status_code == 422
 
-    # 1. Hourly-only report (30 min at 60 RUB/hr = 30 RUB = 3000 kopecks)
+    # 1. Hourly-only report (30 min at 280 RUB/hr = 140 RUB = 14000 kopecks)
     month_before = client.get(f"/api/month?month={today()[:7]}").json()["wages"]
     ov_before = client.get(f"/api/overview?day={today()}").json()["wages"]
     hourly_only = client.post("/api/reports?post=true", json={
@@ -827,13 +827,13 @@ def test_hourly_loader_work_and_loader_rate_settings(client):
     })
     assert hourly_only.status_code == 200, hourly_only.text
     hdoc = hourly_only.json()
-    assert hdoc["wages"] == 3000
+    assert hdoc["wages"] == 14000
     assert hdoc["hourly_minutes"] == 30
-    assert hdoc["hourly_works"][0]["amount"] == 3000
-    assert client.get(f"/api/overview?day={today()}").json()["wages"] == ov_before + 3000
-    assert client.get(f"/api/month?month={today()[:7]}").json()["wages"] == month_before + 3000
+    assert hdoc["hourly_works"][0]["amount"] == 14000
+    assert client.get(f"/api/overview?day={today()}").json()["wages"] == ov_before + 14000
+    assert client.get(f"/api/month?month={today()[:7]}").json()["wages"] == month_before + 14000
 
-    # 2. Mixed report (cut work + packer as loader for 90 min = 90 RUB = 9000 kopecks)
+    # 2. Mixed report (cut work + packer as loader for 90 min = 420 RUB = 42000 kopecks)
     mixed = client.post("/api/reports?post=true", json={
         "date": today(), "stage": "cut",
         "lines": [{"item_id": 100, "quantity": 2, "assignments": [{"staff_id": cutter["id"], "quantity": 2}]}],
@@ -842,18 +842,18 @@ def test_hourly_loader_work_and_loader_rate_settings(client):
     assert mixed.status_code == 200, mixed.text
     mdoc = mixed.json()
     piece_pay = mdoc["lines"][0]["assignments"][0]["rate"] * 2
-    assert mdoc["wages"] == piece_pay + 9000
+    assert mdoc["wages"] == piece_pay + 42000
 
     # Staff detail includes hourly_rows & summary
     packer_detail = client.get(f"/api/staff/{packer['id']}").json()
-    assert any(h["id"] == mdoc["id"] and h["minutes"] == 90 and h["amount"] == 9000 for h in packer_detail["hourly_rows"])
-    assert packer_detail["summary"]["hourly_amount"] >= 9000
+    assert any(h["id"] == mdoc["id"] and h["minutes"] == 90 and h["amount"] == 42000 for h in packer_detail["hourly_rows"])
+    assert packer_detail["summary"]["hourly_amount"] >= 42000
 
     # Correction copies hourly_works into replacement draft & removes corrected hourly wages from month
     corr = client.post(f"/api/reports/{hdoc['id']}/correct", json={"reason": "Уточнение часов грузчика"})
     assert corr.status_code == 200, corr.text
     assert corr.json()["hourly_works"][0]["minutes"] == 30
-    assert client.get(f"/api/month?month={today()[:7]}").json()["wages"] == month_before + piece_pay + 9000
+    assert client.get(f"/api/month?month={today()[:7]}").json()["wages"] == month_before + piece_pay + 42000
 
     # Updating loader_rate via PUT /api/settings changes subsequent calculation
     updated_settings = client.put("/api/settings", json={"loader_rate": "120.00"})
@@ -863,7 +863,71 @@ def test_hourly_loader_work_and_loader_rate_settings(client):
         "hourly_works": [{"staff_id": packer["id"], "minutes": 45}],
     })
     assert prev.status_code == 200 and prev.json()["hourly_works"][0]["amount"] == 9000
-    assert client.put("/api/settings", json={"loader_rate": "60.00"}).status_code == 200
+    assert client.put("/api/settings", json={"loader_rate": "280.00"}).status_code == 200
+
+
+def test_salaried_office_staff_payroll_and_override(client):
+    login(client, "oksana")
+    cur_month = today()[:7]
+    month_before = client.get(f"/api/month?month={cur_month}").json()["wages"]
+
+    created = client.post("/api/staff", json={
+        "name": "Ольга Окладникова", "stage": "office", "position": "Бухгалтер",
+        "hired_on": cur_month + "-01", "active": True,
+        "pay_type": "salary", "monthly_salary": "55000.00",
+        "travel_eligible": True, "travel_amount": "2000.00",
+    })
+    assert created.status_code == 200, created.text
+    sid = created.json()["id"]
+
+    # Appears automatically in payroll, month wages, staff detail, and Excel exports
+    rows = client.get("/api/payroll", params={"stage": "office"}).json()
+    row = next(r for r in rows if r["id"] == sid)
+    assert row["pay_type"] == "salary"
+    assert row["default_salary"] == 5500000
+    assert row["salary_amount"] == 5500000
+    assert row["accrual"] == 5500000
+    assert row["travel"] == 200000
+    assert row["net_total"] == 5700000
+    assert client.get(f"/api/month?month={cur_month}").json()["wages"] == month_before + 5500000
+
+    # Does NOT appear retroactively in months before hired_on
+    past_rows = client.get("/api/payroll", params={"start": "2025-01-01", "end": "2025-01-31", "stage": "office"}).json()
+    assert all(r["id"] != sid for r in past_rows)
+
+    # Individual staff Excel export includes salary line
+    staff_xlsx = client.get(f"/api/staff/{sid}", params={"xlsx": "true"})
+    assert staff_xlsx.status_code == 200
+    wb_rows = list(load_workbook(io.BytesIO(staff_xlsx.content), data_only=True).active.values)
+    assert any(r[1] == "Оклад" and r[-1] == 55000.0 for r in wb_rows[1:])
+
+    # Per-month salary override + NDFL (e.g. half month) without altering base card
+    adj = client.put("/api/payroll/adjustments", json={
+        "month": cur_month, "staff_id": sid,
+        "salary": "27500.00", "ndfl": "3575.00", "memo": "Неполный месяц",
+    })
+    assert adj.status_code == 200, adj.text
+    a = adj.json()
+    assert a["salary_override"] == 2750000
+    assert a["salary_amount"] == 2750000
+    assert a["default_salary"] == 5500000
+    assert a["net_total"] == 2750000 + 200000 - 357500
+
+    # Reset salary override back to card default (None)
+    reset_adj = client.put("/api/payroll/adjustments", json={
+        "month": cur_month, "staff_id": sid, "salary": None, "ndfl": "0", "memo": "",
+    })
+    assert reset_adj.status_code == 200
+    assert reset_adj.json()["salary_amount"] == 5500000
+
+    # Deactivating removes from active month payroll (zero salary)
+    assert client.put(f"/api/staff/{sid}", json={
+        "name": "Ольга Окладникова", "stage": "office", "position": "Бухгалтер",
+        "hired_on": cur_month + "-01", "active": False,
+        "pay_type": "salary", "monthly_salary": "55000.00",
+        "travel_eligible": False, "travel_amount": "0",
+    }).status_code == 200
+    assert client.get(f"/api/month?month={cur_month}").json()["wages"] == month_before
 
 
 def test_staff_travel_and_payroll_adjustments_and_executive_xlsx(client):
@@ -988,10 +1052,12 @@ def test_idempotent_migration_on_existing_db_copy(tmp_path):
             db.commit()
             assert db.execute("SELECT COUNT(*) FROM documents").fetchone()[0] == docs_before
             assert db.execute("SELECT COUNT(*) FROM movements").fetchone()[0] == moves_before
-            assert db.execute("SELECT value FROM settings WHERE key='loader_rate'").fetchone()[0] == "6000"
+            assert db.execute("SELECT value FROM settings WHERE key='loader_rate'").fetchone()[0] in ("6000", "28000")
             assert db.execute("SELECT COUNT(*) FROM specs WHERE TRIM(name)=''").fetchone()[0] == 0
             staff_cols = {r["name"] for r in db.execute("PRAGMA table_info(staff)")}
-            assert {"travel_eligible", "travel_amount"}.issubset(staff_cols)
+            assert {"travel_eligible", "travel_amount", "pay_type", "monthly_salary"}.issubset(staff_cols)
+            adj_cols = {r["name"] for r in db.execute("PRAGMA table_info(payroll_adjustments)")}
+            assert "salary" in adj_cols
             tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             assert {"hourly_works", "payroll_adjustments"}.issubset(tables)
 
@@ -1180,7 +1246,7 @@ def test_clean_db_zero_state_and_clean_start_workflows(tmp_path, monkeypatch):
             "open_month": today()[:7],
             "company": "Швейная фабрика",
             "language": "Русский",
-            "loader_rate": "6000",
+            "loader_rate": "28000",
         }
 
     # 2. Boot app on cleaned DB -> must NOT re-seed demo data; verify zero-state across ALL 7 accounts

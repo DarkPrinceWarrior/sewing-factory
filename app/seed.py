@@ -233,8 +233,8 @@ def seed(db):
     )]
     for doc_id, (sid, mins) in zip(recent_reports, [(40, 90), (58, 60), (44, 120), (59, 30)]):
         db.execute(
-            "INSERT OR IGNORE INTO hourly_works(doc_id,staff_id,work_type,minutes,hourly_rate,amount) VALUES(?,?,'loader',?,6000,?)",
-            (doc_id, sid, mins, mins * 100),
+            "INSERT OR IGNORE INTO hourly_works(doc_id,staff_id,work_type,minutes,hourly_rate,amount) VALUES(?,?,'loader',?,28000,?)",
+            (doc_id, sid, mins, round(mins * 28000 / 60)),
         )
     for sid, trv, debt, adv, ndfl, memo in [
         (8, None, 150000, 300000, 260000, "Аванс и досрочная выдача"),
@@ -249,5 +249,5 @@ def seed(db):
         )
     db.executemany(
         "INSERT OR IGNORE INTO settings VALUES(?,?)",
-        [("seeded","1"),("open_month",open_m),("company","Швейная фабрика"),("language","Русский"),("loader_rate","6000")],
+        [("seeded","1"),("open_month",open_m),("company","Швейная фабрика"),("language","Русский"),("loader_rate","28000")],
     )

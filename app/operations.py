@@ -129,7 +129,7 @@ def latest_spec(db, item_id, day):
 
 def loader_rate(db):
     row = record(db, "SELECT value FROM settings WHERE key = 'loader_rate'")
-    return int(row["value"]) if row else 6000
+    return int(row["value"]) if row else 28000
 
 
 def _check_staff_not_isolated(db, staff_id):

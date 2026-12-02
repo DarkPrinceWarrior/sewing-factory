@@ -1177,7 +1177,7 @@ function ReportEditor({ document }) {
   const ws = useWorkspace()
   const toast = useToast()
   const minDate = ws.settings?.open_month ? ws.settings.open_month + '-01' : undefined
-  const loaderRate = Number(ws.settings?.loader_rate) || 6000
+  const loaderRate = Number(ws.settings?.loader_rate) || 28000
   const [report, set] = useState(() => initialData(document, ws.today, minDate))
   const [tab, setTab] = useState(() =>
     document && !document.lines?.length && document.hourly_works?.length ? 'wages' : 'work'

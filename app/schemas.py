@@ -109,11 +109,14 @@ class Staff(BaseModel):
     active: bool = True
     travel_eligible: bool = False
     travel_amount: Money = Decimal("0")
+    pay_type: Literal["piece", "salary"] = "piece"
+    monthly_salary: Money = Decimal("0")
 
 
 class PayrollAdjustment(BaseModel):
     month: Annotated[str, Field(pattern=r"^20\d\d-(0[1-9]|1[0-2])$")]
     staff_id: Id
+    salary: Money | None = None
     travel: Money | None = None
     debt: Money = Decimal("0")
     advance: Money = Decimal("0")

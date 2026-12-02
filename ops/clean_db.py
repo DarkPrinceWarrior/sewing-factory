@@ -49,14 +49,14 @@ def clean_db(db_path: str | Path) -> dict[str, int]:
             db.execute(
                 "DELETE FROM staff WHERE id NOT IN (SELECT staff_id FROM users WHERE staff_id IS NOT NULL)"
             )
-            db.execute("UPDATE staff SET travel_eligible = 0, travel_amount = 0")
+            db.execute("UPDATE staff SET travel_eligible = 0, travel_amount = 0, pay_type = 'piece', monthly_salary = 0")
             current_month = today()[:7]
             for key, value in (
                 ("seeded", "1"),
                 ("open_month", current_month),
                 ("company", "Швейная фабрика"),
                 ("language", "Русский"),
-                ("loader_rate", "6000"),
+                ("loader_rate", "28000"),
             ):
                 db.execute("INSERT OR REPLACE INTO settings(key, value) VALUES (?, ?)", (key, value))
 

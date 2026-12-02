@@ -31,7 +31,9 @@ CREATE TABLE IF NOT EXISTS items (
 CREATE TABLE IF NOT EXISTS staff (
     id INTEGER PRIMARY KEY, name TEXT NOT NULL, stage TEXT NOT NULL, position TEXT NOT NULL,
     hired_on TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1,
-    travel_eligible INTEGER NOT NULL DEFAULT 0, travel_amount INTEGER NOT NULL DEFAULT 0 CHECK(travel_amount >= 0)
+    travel_eligible INTEGER NOT NULL DEFAULT 0, travel_amount INTEGER NOT NULL DEFAULT 0 CHECK(travel_amount >= 0),
+    pay_type TEXT NOT NULL DEFAULT 'piece' CHECK(pay_type IN ('piece','salary')),
+    monthly_salary INTEGER NOT NULL DEFAULT 0 CHECK(monthly_salary >= 0)
 );
 CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL UNIQUE, password TEXT NOT NULL,
@@ -108,6 +110,7 @@ CREATE TABLE IF NOT EXISTS hourly_works (
 CREATE INDEX IF NOT EXISTS hourly_works_doc ON hourly_works(doc_id);
 CREATE TABLE IF NOT EXISTS payroll_adjustments (
     id INTEGER PRIMARY KEY, month TEXT NOT NULL, staff_id INTEGER NOT NULL REFERENCES staff(id),
+    salary INTEGER CHECK(salary IS NULL OR salary >= 0),
     travel INTEGER CHECK(travel IS NULL OR travel >= 0),
     debt INTEGER NOT NULL DEFAULT 0 CHECK(debt >= 0),
     advance INTEGER NOT NULL DEFAULT 0 CHECK(advance >= 0),
@@ -135,6 +138,13 @@ def migrate(db):
         db.execute("ALTER TABLE staff ADD COLUMN travel_eligible INTEGER NOT NULL DEFAULT 0")
     if "travel_amount" not in staff_cols:
         db.execute("ALTER TABLE staff ADD COLUMN travel_amount INTEGER NOT NULL DEFAULT 0")
+    if "pay_type" not in staff_cols:
+        db.execute("ALTER TABLE staff ADD COLUMN pay_type TEXT NOT NULL DEFAULT 'piece'")
+    if "monthly_salary" not in staff_cols:
+        db.execute("ALTER TABLE staff ADD COLUMN monthly_salary INTEGER NOT NULL DEFAULT 0")
+    adj_cols = {row["name"] for row in db.execute("PRAGMA table_info(payroll_adjustments)")}
+    if "salary" not in adj_cols:
+        db.execute("ALTER TABLE payroll_adjustments ADD COLUMN salary INTEGER")
     spec_cols = {row["name"] for row in db.execute("PRAGMA table_info(specs)")}
     if "name" not in spec_cols:
         db.execute("ALTER TABLE specs ADD COLUMN name TEXT NOT NULL DEFAULT ''")
@@ -142,7 +152,7 @@ def migrate(db):
     item_cols = {row["name"] for row in db.execute("PRAGMA table_info(items)")}
     if "isolated_warehouse_id" not in item_cols:
         db.execute("ALTER TABLE items ADD COLUMN isolated_warehouse_id INTEGER REFERENCES warehouses(id)")
-    db.execute("INSERT OR IGNORE INTO settings(key, value) VALUES ('loader_rate', '6000')")
+    db.execute("INSERT OR IGNORE INTO settings(key, value) VALUES ('loader_rate', '28000')")
 
 
 def now():

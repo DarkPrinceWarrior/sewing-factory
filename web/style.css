@@ -875,6 +875,8 @@ td.empty .empty-state,
 .cut { background: var(--primary); }
 .sew { background: var(--link); }
 .pack { background: var(--success); }
+.office { background: #c4832b; }
+.warehouse { background: #6b7280; }
 .output-wages { border-left: 1px solid var(--border); min-height: 112px; display: flex; flex-direction: column; justify-content: center; padding-left: 20px; gap: 6px; }
 .output-wages span { color: var(--muted); font-size: 13px; line-height: 19px; }
 .output-wages strong { font-size: 30px; line-height: 38px; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }

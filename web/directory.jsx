@@ -897,8 +897,20 @@ function PayrollAdjustmentDialog({ row, month, staffList = [], existingRows = []
       ? selectedStaff.travel_amount || 0
       : 0
 
+  const isSalaried = activeRow
+    ? activeRow.pay_type === 'salary' || activeRow.salary_override != null
+    : selectedStaff?.pay_type === 'salary'
+
+  const defaultSalary = activeRow
+    ? activeRow.default_salary || 0
+    : selectedStaff?.pay_type === 'salary'
+      ? selectedStaff.monthly_salary || 0
+      : 0
+
+  const [useDefaultSalary, setUseDefaultSalary] = useState(() => (activeRow ? activeRow.salary_override == null : true))
   const [useDefaultTravel, setUseDefaultTravel] = useState(() => (activeRow ? activeRow.travel_override == null : true))
   const [data, setData] = useState(() => ({
+    salary: activeRow ? toRubInput(activeRow.salary_amount ?? defaultSalary) : toRubInput(defaultSalary),
     travel: activeRow ? toRubInput(activeRow.travel) : toRubInput(defaultTravel),
     debt: activeRow ? toRubInput(activeRow.debt) : '0',
     advance: activeRow ? toRubInput(activeRow.advance) : '0',
@@ -909,8 +921,10 @@ function PayrollAdjustmentDialog({ row, month, staffList = [], existingRows = []
   useEffect(() => {
     if (row) return
     if (activeRow) {
+      setUseDefaultSalary(activeRow.salary_override == null)
       setUseDefaultTravel(activeRow.travel_override == null)
       setData({
+        salary: toRubInput(activeRow.salary_amount ?? activeRow.default_salary ?? 0),
         travel: toRubInput(activeRow.travel),
         debt: toRubInput(activeRow.debt),
         advance: toRubInput(activeRow.advance),
@@ -919,12 +933,20 @@ function PayrollAdjustmentDialog({ row, month, staffList = [], existingRows = []
       })
     } else if (selectedStaff) {
       const def = selectedStaff.travel_eligible ? selectedStaff.travel_amount || 0 : 0
+      const defSal = selectedStaff.pay_type === 'salary' ? selectedStaff.monthly_salary || 0 : 0
+      setUseDefaultSalary(true)
       setUseDefaultTravel(true)
-      setData({ travel: toRubInput(def), debt: '0', advance: '0', ndfl: '0', memo: '' })
+      setData({ salary: toRubInput(defSal), travel: toRubInput(def), debt: '0', advance: '0', ndfl: '0', memo: '' })
     }
   }, [row, activeRow, selectedStaff])
 
-  const accrual = activeRow ? activeRow.accrual || 0 : 0
+  const baseNonSalaryAccrual = activeRow ? (activeRow.piece_amount || 0) + (activeRow.hourly_amount || 0) : 0
+  const salaryKopecks = isSalaried
+    ? useDefaultSalary
+      ? defaultSalary
+      : parseRubToKopecks(data.salary)
+    : 0
+  const accrual = baseNonSalaryAccrual + salaryKopecks
   const travelKopecks = useDefaultTravel ? defaultTravel : parseRubToKopecks(data.travel)
   const debtKopecks = parseRubToKopecks(data.debt)
   const advanceKopecks = parseRubToKopecks(data.advance)
@@ -933,7 +955,7 @@ function PayrollAdjustmentDialog({ row, month, staffList = [], existingRows = []
 
   return (
     <Dialog
-      title={row ? 'Корректировка ведомости · ' + row.name : 'Добавить удержание или проезд'}
+      title={row ? 'Корректировка ведомости · ' + row.name : 'Добавить запись в ведомость'}
       close={close}
       closeDisabled={state.busy}
       footer={<FormActions form={formId} busy={state.busy} cancel={close} submit="Сохранить" />}
@@ -948,6 +970,7 @@ function PayrollAdjustmentDialog({ row, month, staffList = [], existingRows = []
             const payload = {
               month,
               staff_id: targetId,
+              salary: isSalaried ? (useDefaultSalary ? null : Number(data.salary || 0)) : null,
               travel: useDefaultTravel ? null : Number(data.travel || 0),
               debt: Number(data.debt || 0),
               advance: Number(data.advance || 0),
@@ -962,7 +985,7 @@ function PayrollAdjustmentDialog({ row, month, staffList = [], existingRows = []
       >
         <p className="muted">
           Расчётный месяц: <strong>{monthText(month)}</strong>
-          {row ? ' · Начислено: ' + money(accrual) : ''}
+          {accrual > 0 ? ' · Начислено: ' + money(accrual) : ''}
         </p>
 
         <div className="form-grid">
@@ -976,11 +999,54 @@ function PayrollAdjustmentDialog({ row, month, staffList = [], existingRows = []
                   s.id,
                   s.name,
                   false,
-                  [s.position, stages[s.stage]].filter(Boolean).join(' · ')
+                  [s.position, stages[s.stage], s.pay_type === 'salary' ? 'оклад ' + money(s.monthly_salary) : '']
+                    .filter(Boolean)
+                    .join(' · ')
                 ])}
                 onChange={e => {
                   setStaffId(e.target.value)
+                  setUseDefaultSalary(true)
                   setUseDefaultTravel(true)
+                }}
+              />
+            </Field>
+          )}
+
+          {isSalaried && (
+            <Field
+              label="Оклад за месяц, ₽"
+              wide
+              action={
+                !useDefaultSalary ? (
+                  <button
+                    type="button"
+                    className="field-inline-action"
+                    onClick={() => {
+                      setUseDefaultSalary(true)
+                      setData(v => ({ ...v, salary: toRubInput(defaultSalary) }))
+                    }}
+                  >
+                    Из карточки ({money(defaultSalary)})
+                  </button>
+                ) : null
+              }
+              help={
+                useDefaultSalary
+                  ? 'Из карточки сотрудника: ' + money(defaultSalary)
+                  : 'Задано вручную на этот месяц (например, при неполном месяце)'
+              }
+            >
+              <input
+                required
+                type="number"
+                inputMode="decimal"
+                min="0"
+                max="20000000"
+                step=".01"
+                value={useDefaultSalary ? toRubInput(defaultSalary) : data.salary}
+                onChange={e => {
+                  setUseDefaultSalary(false)
+                  setData(v => ({ ...v, salary: e.target.value }))
                 }}
               />
             </Field>
@@ -1167,6 +1233,17 @@ export function People() {
           ...(canWrite
             ? [
                 {
+                  label: 'Оплата',
+                  cell: r =>
+                    r.pay_type === 'salary' ? (
+                      <span>
+                        Оклад · <strong>{money(r.monthly_salary)}</strong>
+                      </span>
+                    ) : (
+                      <span className="muted">Сдельная</span>
+                    )
+                },
+                {
                   label: 'Проезд',
                   align: 'right',
                   cell: r =>
@@ -1212,6 +1289,8 @@ function StaffForm({ record, today, close, done }) {
           stage: record.stage,
           hired_on: record.hired_on,
           active: !!record.active,
+          pay_type: record.pay_type || 'piece',
+          monthly_salary: record.monthly_salary ? toRubInput(record.monthly_salary) : '',
           travel_eligible: !!record.travel_eligible,
           travel_amount: record.travel_amount ? toRubInput(record.travel_amount) : '2500'
         }
@@ -1221,6 +1300,8 @@ function StaffForm({ record, today, close, done }) {
           stage: 'cut',
           hired_on: today,
           active: true,
+          pay_type: 'piece',
+          monthly_salary: '',
           travel_eligible: false,
           travel_amount: '2500'
         }
@@ -1245,6 +1326,8 @@ function StaffForm({ record, today, close, done }) {
               stage: data.stage,
               hired_on: data.hired_on,
               active: data.active,
+              pay_type: data.pay_type,
+              monthly_salary: data.pay_type === 'salary' ? Number(data.monthly_salary || 0) : 0,
               travel_eligible: Boolean(data.travel_eligible),
               travel_amount: data.travel_eligible ? Number(data.travel_amount || 0) : 0
             }
@@ -1262,8 +1345,47 @@ function StaffForm({ record, today, close, done }) {
             <input required maxLength="180" value={data.position} onChange={edit(set, 'position')} />
           </Field>
           <Field label="Участок">
-            <Select value={data.stage} entries={Object.entries(stages)} onChange={edit(set, 'stage')} />
+            <Select
+              value={data.stage}
+              entries={Object.entries(stages)}
+              onChange={e => {
+                const nextStage = e.target.value
+                set(v => ({
+                  ...v,
+                  stage: nextStage,
+                  pay_type: !record && nextStage === 'office' ? 'salary' : v.pay_type
+                }))
+              }}
+            />
           </Field>
+          <Field label="Форма оплаты">
+            <Select
+              value={data.pay_type}
+              entries={[
+                ['piece', 'Сдельная'],
+                ['salary', 'Оклад']
+              ]}
+              onChange={edit(set, 'pay_type')}
+            />
+          </Field>
+          {data.pay_type === 'salary' && (
+            <Field
+              label="Оклад в месяц, ₽"
+              help="Автоматически начисляется в ведомость зарплаты каждый месяц"
+            >
+              <input
+                required
+                type="number"
+                inputMode="decimal"
+                min="0"
+                max="20000000"
+                step=".01"
+                placeholder="Например: 50000"
+                value={data.monthly_salary}
+                onChange={edit(set, 'monthly_salary')}
+              />
+            </Field>
+          )}
           <Field label="Дата приёма">
             <DateControl required max={today} value={data.hired_on} onChange={edit(set, 'hired_on')} />
           </Field>
@@ -1342,7 +1464,11 @@ export function StaffDetail({ id }) {
           stage: d.staff.stage,
           position: d.staff.position,
           month,
-          accrual: pieceAmount + hourlyAmount,
+          pay_type: d.staff.pay_type || 'piece',
+          default_salary: d.staff.pay_type === 'salary' ? d.staff.monthly_salary || 0 : 0,
+          salary_override: null,
+          salary_amount: d.staff.pay_type === 'salary' && d.staff.active ? d.staff.monthly_salary || 0 : 0,
+          accrual: pieceAmount + hourlyAmount + (d.staff.pay_type === 'salary' && d.staff.active ? d.staff.monthly_salary || 0 : 0),
           piece_amount: pieceAmount,
           hourly_amount: hourlyAmount,
           hourly_minutes: hourlyMinutes,
@@ -1353,17 +1479,31 @@ export function StaffDetail({ id }) {
           debt: 0,
           advance: 0,
           ndfl: 0,
-          net_total: pieceAmount + hourlyAmount + (d.staff.travel_eligible ? d.staff.travel_amount || 0 : 0),
+          net_total:
+            pieceAmount +
+            hourlyAmount +
+            (d.staff.pay_type === 'salary' && d.staff.active ? d.staff.monthly_salary || 0 : 0) +
+            (d.staff.travel_eligible ? d.staff.travel_amount || 0 : 0),
           memo: ''
         }
 
+        const isSalariedStaff = d.staff.pay_type === 'salary'
+        const salaryAmount = effectiveSummary.salary_amount || 0
         const totalDeductions = effectiveSummary.debt + effectiveSummary.advance + effectiveSummary.ndfl
         const hasHourly = canWrite && (hourlyMinutes > 0 || (effectiveSummary.hourly_minutes || 0) > 0)
-        const paySubtitle = isProductionWorker
-          ? hasHourly
-            ? 'сдельная + грузчик'
-            : 'сдельная оплата'
-          : (stages[d.staff.stage] || d.staff.stage) + (hasHourly ? ' · грузчик' : '')
+        const paySubtitle = isSalariedStaff
+          ? (stages[d.staff.stage] || d.staff.stage) + ' · оклад' + (hasHourly ? ' + грузчик' : '')
+          : isProductionWorker
+            ? hasHourly
+              ? 'сдельная + грузчик'
+              : 'сдельная оплата'
+            : (stages[d.staff.stage] || d.staff.stage) + (hasHourly ? ' · грузчик' : '')
+
+        const accrualParts = [
+          salaryAmount > 0 ? 'Оклад ' + money(salaryAmount) : '',
+          pieceAmount > 0 ? 'Сдельная ' + money(pieceAmount) : '',
+          hourlyAmount > 0 ? 'Грузчик ' + money(hourlyAmount) : ''
+        ].filter(Boolean)
 
         return (
           <Page
@@ -1378,9 +1518,11 @@ export function StaffDetail({ id }) {
                     label: 'Начисление',
                     value: money(effectiveSummary.accrual),
                     meta:
-                      hourlyAmount > 0
-                        ? 'Сдельная ' + money(pieceAmount) + ' · Грузчик ' + money(hourlyAmount)
-                        : 'Выработка: ' + qty(quantity) + ' компл.'
+                      accrualParts.length > 0
+                        ? accrualParts.join(' · ')
+                        : isSalariedStaff
+                          ? 'Оклад: ' + money(d.staff.monthly_salary || 0) + ' / мес.'
+                          : 'Выработка: ' + qty(quantity) + ' компл.'
                   },
                   {
                     label: 'Проезд',
@@ -1407,7 +1549,7 @@ export function StaffDetail({ id }) {
             {works && (
               <Tabs
                 items={[
-                  ['wages', 'Выработка и начисления'],
+                  ['wages', isSalariedStaff && !isProductionWorker ? 'Начисления' : 'Выработка и начисления'],
                   ['profile', 'Личные данные']
                 ]}
                 value={activeTab}
@@ -1425,9 +1567,14 @@ export function StaffDetail({ id }) {
                         ['Участок', stages[d.staff.stage] || d.staff.stage],
                         ['Должность', d.staff.position],
                         ['Дата приёма', dayText(d.staff.hired_on)],
-                        ...(isProductionWorker ? [['Форма оплаты', 'Сдельная']] : []),
                         ...(canWrite
                           ? [
+                              [
+                                'Форма оплаты',
+                                isSalariedStaff
+                                  ? 'Оклад · ' + money(d.staff.monthly_salary || 0) + ' / мес.'
+                                  : 'Сдельная'
+                              ],
                               [
                                 'Компенсация проезда',
                                 d.staff.travel_eligible ? (
@@ -1437,7 +1584,9 @@ export function StaffDetail({ id }) {
                                 )
                               ]
                             ]
-                          : []),
+                          : isProductionWorker
+                            ? [['Форма оплаты', 'Сдельная']]
+                            : []),
                         [
                           'Статус',
                           <Status
@@ -1490,10 +1639,18 @@ export function StaffDetail({ id }) {
                 >
                   <div className="surface-panel">
                     <div className="calc-summary">
-                      <div className="calc-summary-row">
-                        <span>Сдельная выработка ({qty(quantity)} компл.)</span>
-                        <strong>{money(pieceAmount)}</strong>
-                      </div>
+                      {(isSalariedStaff || salaryAmount > 0) && (
+                        <div className="calc-summary-row">
+                          <span>Оклад за месяц</span>
+                          <strong>{money(salaryAmount)}</strong>
+                        </div>
+                      )}
+                      {(!isSalariedStaff || pieceAmount > 0) && (
+                        <div className="calc-summary-row">
+                          <span>Сдельная выработка ({qty(quantity)} компл.)</span>
+                          <strong>{money(pieceAmount)}</strong>
+                        </div>
+                      )}
                       {hourlyMinutes > 0 && (
                         <div className="calc-summary-row">
                           <span>Почасовая работа · Грузчик ({duration(hourlyMinutes)})</span>
@@ -1635,7 +1792,7 @@ export function StaffDetail({ id }) {
                   </Section>
                 )}
 
-                {(d.rows.length > 0 || hourlyRows.length > 0) && (
+                {(d.rows.length > 0 || hourlyRows.length > 0 || salaryAmount > 0) && (
                   <ActionRow>
                     <Download path={'/staff/' + id} options={filters}>
                       Скачать расчёт
@@ -1698,6 +1855,7 @@ export function Payroll() {
           <small className="cell-secondary">
             {[
               stages[r.stage] || r.stage,
+              r.pay_type === 'salary' ? 'оклад' : '',
               r.hourly_minutes > 0 ? 'грузчик ' + duration(r.hourly_minutes) : '',
               (r.memo || '').trim()
             ]
@@ -1773,11 +1931,13 @@ export function Payroll() {
           const totalDeductions = totalDebt + totalAdvance + totalNdfl
           const totalNet = rows.reduce((s, r) => s + (r.net_total || 0), 0)
 
-          const byStage = production.map(([code, label]) => {
-            const group = rows.filter(r => r.stage === code)
-            const amount = group.reduce((s, r) => s + (r.accrual || 0), 0)
-            return { code, label, count: group.length, amount }
-          })
+          const byStage = Object.entries(stages)
+            .map(([code, label]) => {
+              const group = rows.filter(r => r.stage === code)
+              const amount = group.reduce((s, r) => s + (r.accrual || 0), 0)
+              return { code, label, count: group.length, amount }
+            })
+            .filter(s => production.some(([p]) => p === s.code) || s.amount > 0)
 
           return (
             <>
@@ -2334,12 +2494,12 @@ export function Settings() {
   const toast = useToast()
   const canWrite = roleCanWrite(user)
 
-  const currentLoaderRateKopecks = Number(settings?.loader_rate ?? 6000)
+  const currentLoaderRateKopecks = Number(settings?.loader_rate ?? 28000)
   const [loaderRate, setLoaderRate] = useState(() => toRubInput(currentLoaderRateKopecks))
   const rateState = useAction()
 
   useEffect(() => {
-    setLoaderRate(toRubInput(Number(settings?.loader_rate ?? 6000)))
+    setLoaderRate(toRubInput(Number(settings?.loader_rate ?? 28000)))
   }, [settings?.loader_rate])
 
   const [data, setData] = useState({ old: '', new: '', repeat: '' })

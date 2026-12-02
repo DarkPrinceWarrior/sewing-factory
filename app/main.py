@@ -640,8 +640,11 @@ def add_staff(data:model.Staff,db:DB,user:User):
     with transaction(db):
         ops.past_day(data.hired_on)
         travel_amount=to_units(data.travel_amount,100)
-        i=db.execute("INSERT INTO staff(name,stage,position,hired_on,active,travel_eligible,travel_amount) VALUES(?,?,?,?,?,?,?)",
-            (data.name.strip(),data.stage,data.position.strip(),str(data.hired_on),data.active,1 if data.travel_eligible else 0,travel_amount)).lastrowid
+        monthly_salary=to_units(data.monthly_salary,100) if data.pay_type=="salary" else 0
+        i=db.execute("""INSERT INTO staff(name,stage,position,hired_on,active,travel_eligible,travel_amount,pay_type,monthly_salary)
+            VALUES(?,?,?,?,?,?,?,?,?)""",
+            (data.name.strip(),data.stage,data.position.strip(),str(data.hired_on),data.active,1 if data.travel_eligible else 0,
+             travel_amount,data.pay_type,monthly_salary)).lastrowid
     return {"id":i}
 
 
@@ -655,8 +658,11 @@ def update_staff(staff_id:int,data:model.Staff,db:DB,user:User):
         ops.past_day(data.hired_on)
         name=data.name.strip()
         travel_amount=to_units(data.travel_amount,100)
-        db.execute("UPDATE staff SET name=?,stage=?,position=?,hired_on=?,active=?,travel_eligible=?,travel_amount=? WHERE id=?",
-            (name,data.stage,data.position.strip(),str(data.hired_on),data.active,1 if data.travel_eligible else 0,travel_amount,staff_id))
+        monthly_salary=to_units(data.monthly_salary,100) if data.pay_type=="salary" else 0
+        db.execute("""UPDATE staff SET name=?,stage=?,position=?,hired_on=?,active=?,travel_eligible=?,travel_amount=?,
+            pay_type=?,monthly_salary=? WHERE id=?""",
+            (name,data.stage,data.position.strip(),str(data.hired_on),data.active,1 if data.travel_eligible else 0,
+             travel_amount,data.pay_type,monthly_salary,staff_id))
         db.execute("UPDATE users SET name=? WHERE staff_id=?",(name,staff_id))
         if not data.active:
             db.execute("DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE staff_id=?)",(staff_id,))
@@ -687,6 +693,8 @@ def staff(staff_id:int,db:DB,user:User,start:Date=None,end:Date=None,xlsx:bool=F
         excel_rows=[[r["date"],r["code"],r["name"],r["size"],r["quantity"]/1000,r["rate"]/100,r["amount"]/100] for r in hist]
         for h in hourly:
             excel_rows.append([h["date"],h["code"],"Грузчик (почасовая)",f"{h['minutes']} мин",round(h["minutes"]/60,2),h["hourly_rate"]/100,h["amount"]/100])
+        if summary and summary.get("salary_amount",0) > 0:
+            excel_rows.append([s[:7],"Оклад","Оклад за месяц","—",1,summary["salary_amount"]/100,summary["salary_amount"]/100])
         excel_rows.sort(key=lambda row: (row[0], row[1]), reverse=True)
         return export_xlsx("Начисления сотрудника",["Дата","Документ","Изделие / работа","Размер / время","Количество","Расценка, ₽","Начислено, ₽"],excel_rows)
     return {"staff":p,"rows":hist,"hourly_rows":hourly,"summary":summary}
@@ -742,17 +750,18 @@ def save_payroll_adjustment(data:model.PayrollAdjustment,db:DB,user:User):
         ops.required(db,"staff",data.staff_id)
         if _staff_has_isolated_grant(db, data.staff_id):
             raise HTTPException(404,"Сотрудник не найден")
+        salary=to_units(data.salary,100) if data.salary is not None else None
         travel=to_units(data.travel,100) if data.travel is not None else None
         debt=to_units(data.debt,100)
         advance=to_units(data.advance,100)
         ndfl=to_units(data.ndfl,100)
         db.execute("""
-            INSERT INTO payroll_adjustments(month,staff_id,travel,debt,advance,ndfl,memo,updated_at,updated_by)
-            VALUES(?,?,?,?,?,?,?,?,?)
+            INSERT INTO payroll_adjustments(month,staff_id,salary,travel,debt,advance,ndfl,memo,updated_at,updated_by)
+            VALUES(?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(month,staff_id) DO UPDATE SET
-              travel=excluded.travel,debt=excluded.debt,advance=excluded.advance,ndfl=excluded.ndfl,
+              salary=excluded.salary,travel=excluded.travel,debt=excluded.debt,advance=excluded.advance,ndfl=excluded.ndfl,
               memo=excluded.memo,updated_at=excluded.updated_at,updated_by=excluded.updated_by
-        """,(data.month,data.staff_id,travel,debt,advance,ndfl,data.memo,now(),user["id"]))
+        """,(data.month,data.staff_id,salary,travel,debt,advance,ndfl,data.memo,now(),user["id"]))
     y,m=map(int,data.month.split("-"))
     rows=read.payroll(db,f"{data.month}-01",f"{data.month}-{monthrange(y,m)[1]:02d}",staff=data.staff_id,include_zero=True)
     return rows[0]

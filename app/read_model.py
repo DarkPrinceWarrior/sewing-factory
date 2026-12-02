@@ -331,7 +331,7 @@ def payroll(db,start,end,stage="",staff=0,include_zero=False):
       ) GROUP BY staff_id
     """,(start,end,start,end))}
     adj_map={r["staff_id"]: r for r in records(db,"SELECT * FROM payroll_adjustments WHERE month=?",(month,))}
-    sql="""SELECT id,name,stage,position,active,travel_eligible,travel_amount FROM staff
+    sql="""SELECT id,name,stage,position,hired_on,active,travel_eligible,travel_amount,pay_type,monthly_salary FROM staff
            WHERE NOT EXISTS (
              SELECT 1 FROM users u JOIN grants g ON g.user_id=u.id JOIN warehouses w ON w.id=g.warehouse_id
              WHERE u.staff_id=staff.id AND w.isolated=1
@@ -353,11 +353,20 @@ def payroll(db,start,end,stage="",staff=0,include_zero=False):
         quantity=pr["quantity"] if pr else 0
         hourly_amount=hr["amount"] if hr else 0
         hourly_minutes=hr["minutes"] if hr else 0
-        accrual=piece_amount+hourly_amount
+        pay_type=p["pay_type"] or "piece"
+        default_salary=p["monthly_salary"] if pay_type=="salary" else 0
+        salary_override=adj["salary"] if adj else None
+        if salary_override is not None:
+            salary_amount=salary_override
+        elif pay_type=="salary" and p["active"] and p["hired_on"]<=end:
+            salary_amount=p["monthly_salary"]
+        else:
+            salary_amount=0
+        accrual=piece_amount+hourly_amount+salary_amount
         travel_override=adj["travel"] if adj else None
         if travel_override is not None:
             travel=travel_override
-        elif p["travel_eligible"] and (p["active"] or accrual>0):
+        elif p["travel_eligible"] and p["hired_on"]<=end and (p["active"] or accrual>0):
             travel=p["travel_amount"]
         else:
             travel=0
@@ -371,6 +380,8 @@ def payroll(db,start,end,stage="",staff=0,include_zero=False):
         rows.append({
             "id": sid, "name": p["name"], "stage": p["stage"], "position": p["position"],
             "active": p["active"], "month": month, "quantity": quantity,
+            "pay_type": pay_type, "default_salary": default_salary,
+            "salary_override": salary_override, "salary_amount": salary_amount,
             "piece_amount": piece_amount, "hourly_minutes": hourly_minutes, "hourly_amount": hourly_amount,
             "accrual": accrual, "amount": accrual,
             "travel_eligible": bool(p["travel_eligible"]),
